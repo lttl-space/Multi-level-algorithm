@@ -16,7 +16,7 @@ import bisect
 from .execution_level import apply_execution
 from .link_level import ACTIONS, build_candidates, l1_perceive
 from .models import L1Candidate, Plan, Snapshot, VehicleCandidates
-from .network_level import plan_network
+from .network_level import plan_fleet_global, plan_network
 
 
 @dataclass
@@ -24,7 +24,6 @@ class _ControllerState:
     prev_plan_by_intersection: Dict[str, Plan] = field(default_factory=dict)
     prev_accel_cmds: Dict[str, float] = field(default_factory=dict)
     trajectory_history: Dict[str, List[Tuple[float, float]]] = field(default_factory=lambda: defaultdict(list))
-
 
 
 class HierarchicalController:
@@ -116,6 +115,27 @@ class HierarchicalController:
             plan.debug = None
 
         # Persist for switching penalty.
+        self._state.prev_plan_by_intersection[str(snapshot.intersection_id)] = plan
+        return plan
+
+    def step_fleet(self, snapshot: Snapshot) -> Plan:
+        """Run one global (fleet-level) control tick.
+
+        This consumes a Snapshot whose vehicles cover the whole fleet (tail->head on the ring).
+        It does not perform signal micro-adjustment; it outputs only per-vehicle speed guidance
+        (plus optional extra dwell for vehicles currently at stops).
+        """
+        snapshot.validate()
+
+        # Fleet-level planning: global headway equalization on the ring.
+        prev_plan = self._state.prev_plan_by_intersection.get(str(snapshot.intersection_id))
+        plan = plan_fleet_global(snapshot, prev_plan=prev_plan)
+
+        # L0: comfort/safety clamps.
+        plan, accel_cmds = apply_execution(snapshot, plan, prev_accel_cmds=self._state.prev_accel_cmds)
+        self._state.prev_accel_cmds = accel_cmds
+
+        # Persist for stability (optional use by future extensions).
         self._state.prev_plan_by_intersection[str(snapshot.intersection_id)] = plan
         return plan
 

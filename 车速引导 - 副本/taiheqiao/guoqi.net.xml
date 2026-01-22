@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 
-<!-- generated on 2026-01-20 14:56:16 by Eclipse SUMO netedit Version 1.19.0
+<!-- generated on 2026-01-23 07:39:12 by Eclipse SUMO netedit Version 1.19.0
 <configuration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/neteditConfiguration.xsd">
 
     <input>
@@ -1392,23 +1392,23 @@
     </edge>
 
     <tlLogic id="J15" type="static" programID="0" offset="0">
-        <phase duration="30" state="rrGGGg"/>
-        <phase duration="3"  state="rrGyyy"/>
+        <phase duration="111110" state="rrGGGg"/>
+        <phase duration="1"  state="rrGyyy"/>
         <phase duration="30" state="GGGrrr"/>
         <phase duration="3"  state="yyGrrr"/>
     </tlLogic>
     <tlLogic id="J21" type="static" programID="0" offset="0">
-        <phase duration="30" state="GG"/>
+        <phase duration="111130" state="GG"/>
         <phase duration="3"  state="yy"/>
         <phase duration="30" state="rr"/>
     </tlLogic>
     <tlLogic id="J24" type="static" programID="0" offset="0">
-        <phase duration="30" state="GG"/>
+        <phase duration="111130" state="GG"/>
         <phase duration="3"  state="yy"/>
         <phase duration="30" state="rr"/>
     </tlLogic>
     <tlLogic id="J4" type="static" programID="0" offset="0">
-        <phase duration="30" state="GGgrrrGGgrrr"/>
+        <phase duration="111130" state="GGgrrrGGgrrr"/>
         <phase duration="3"  state="yyyrrryyyrrr"/>
         <phase duration="30" state="rrrGGgrrrGGg"/>
         <phase duration="3"  state="rrryyyrrryyy"/>

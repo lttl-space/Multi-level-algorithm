@@ -1445,7 +1445,11 @@ def plot_headway_error_timeline(
         if not isinstance(ordered, list) or len(ordered) < 2:
             continue
         buses = snap.get("buses", {})
-        gaps = snap.get("global_spacetime_gaps") or {}
+        gaps = snap.get("spacetime_headways_true")
+        if not isinstance(gaps, dict):
+            gaps = snap.get("spacetime_headways_projected")
+        if not isinstance(gaps, dict):
+            gaps = snap.get("global_spacetime_gaps")
         if not isinstance(gaps, dict):
             gaps = {}
 
@@ -1571,7 +1575,11 @@ def plot_headway_error_heatmap(
         if not isinstance(ordered, list) or len(ordered) < 2:
             continue
         buses = snap.get("buses", {})
-        gaps = snap.get("global_spacetime_gaps") or {}
+        gaps = snap.get("spacetime_headways_true")
+        if not isinstance(gaps, dict):
+            gaps = snap.get("spacetime_headways_projected")
+        if not isinstance(gaps, dict):
+            gaps = snap.get("global_spacetime_gaps")
         if not isinstance(gaps, dict):
             gaps = {}
 
@@ -1829,38 +1837,76 @@ def plot_realtime_headway(collector, expected_headway: float,
         print("[Visualization] 无实时车头时距数据，跳过")
         return
 
-    # 按车辆对分组
+    # 按车辆对分组（只绘制相邻对，排除环回 head->tail）
     by_pair: Dict[str, List] = {}
     for hw in collector.realtime_headways:
         pair_key = f"{hw.rear_bus}→{hw.front_bus}"
-        if pair_key not in by_pair:
-            by_pair[pair_key] = []
-        by_pair[pair_key].append(hw)
+        if pair_key not in ("bus_2→bus_1", "bus_3→bus_2"):
+            continue
+        by_pair.setdefault(pair_key, []).append(hw)
 
     fig, axes = plt.subplots(2, 1, figsize=(14, 8), sharex=True)
     colors = ['#FF6B6B', '#4ECDC4', '#45B7D1', '#96CEB4']
 
-    # Panel 1: 时空车头时距 (spacetime_headway)
+    # Panel 1: 真实时空车头时距(实线) + 投影时距(虚线)
     ax1 = axes[0]
+    station_marker_added = False
     for idx, (pair_key, hws) in enumerate(sorted(by_pair.items())):
         times = [hw.time for hw in hws]
-        time_gaps = [
-            hw.spacetime_headway if hw.spacetime_headway >= 0 else 9999.0
+        true_gaps = [hw.spacetime_headway if hw.spacetime_headway >= 0 else 9999.0 for hw in hws]
+        proj_gaps = [getattr(hw, "projected_headway", -1.0) if getattr(hw, "projected_headway", -1.0) >= 0 else 9999.0 for hw in hws]
+
+        valid_true = [(t, g) for t, g in zip(times, true_gaps) if g < 9999]
+        if valid_true:
+            t_vals, g_vals = zip(*valid_true)
+            ax1.plot(
+                t_vals,
+                g_vals,
+                linewidth=1.2,
+                alpha=0.85,
+                color=colors[idx % len(colors)],
+                label=pair_key,
+            )
+
+        # 标注“站点锚点”回退（当轨迹不足时，以站点通过时刻差作为真实 headway）
+        station_pts = [
+            (float(hw.time), float(hw.spacetime_headway))
             for hw in hws
+            if getattr(hw, "headway_source", "") == "station" and float(getattr(hw, "spacetime_headway", -1.0)) >= 0.0
         ]
-        valid_data = [(t, g) for t, g in zip(times, time_gaps) if g < 9999]
-        if valid_data:
-            t_vals, g_vals = zip(*valid_data)
-            ax1.plot(t_vals, g_vals, linewidth=1.2, alpha=0.8,
-                    color=colors[idx % len(colors)], label=pair_key)
+        if station_pts:
+            t_s, g_s = zip(*station_pts)
+            ax1.scatter(
+                t_s,
+                g_s,
+                s=18,
+                marker="x",
+                alpha=0.9,
+                color=colors[idx % len(colors)],
+                label="station_fallback" if not station_marker_added else None,
+            )
+            station_marker_added = True
+
+        valid_proj = [(t, g) for t, g in zip(times, proj_gaps) if g < 9999]
+        if valid_proj:
+            t_vals, g_vals = zip(*valid_proj)
+            ax1.plot(
+                t_vals,
+                g_vals,
+                linewidth=1.0,
+                alpha=0.45,
+                linestyle="--",
+                color=colors[idx % len(colors)],
+                label=f"{pair_key} (proj)",
+            )
 
     ax1.axhline(y=expected_headway, color='green', linestyle='--',
                linewidth=2, alpha=0.7, label=f'期望时距 ({expected_headway}s)')
-    ax1.set_ylabel('时空车头时距 (秒)', fontsize=11)
-    ax1.set_title('实时车头时距 - 时空时距 (前车到达后车当前位置的时间差)', fontsize=12)
+    ax1.set_ylabel('车头时距 (秒)', fontsize=11)
+    ax1.set_title('实时车头时距 - 真实时空时距(实线) vs 投影时距(虚线)', fontsize=12)
     ax1.legend(loc='upper right', ncol=3, fontsize=9)
     ax1.grid(True, alpha=0.3)
-    ax1.set_ylim(0, min(300, expected_headway * 3))
+    ax1.set_ylim(0, max(300, expected_headway * 3))
 
     # Panel 2: 空间间隔 (distance_gap)
     ax2 = axes[1]

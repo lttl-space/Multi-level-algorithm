@@ -233,59 +233,54 @@ def l2_decide(snapshot: Snapshot, candidates: List[VehicleCandidates], ctx: L2Co
                 ]
                 delays = [float(Ts[i]) - float(nominals[i]) for i in range(n)]
 
-                # 1. Internal gaps
+                # 1) Internal gaps (rear i -> front i+1).
                 for i in range(n - 1):
-                    # Safety: purely local ToA difference
+                    # Safety: purely local ToA difference at the stopline.
                     h_safety = max(0.0, float(Ts[i]) - float(Ts[i + 1]))
                     headways_safety.append(h_safety)
 
-                    # Control: use global spacetime gap if available
+                    # Control: propagate global spacetime headway by relative delay.
                     rear_v = vehicles_sorted[i]
                     h_base = None
                     if snapshot.global_spacetime_gaps:
                         h_base = snapshot.global_spacetime_gaps.get(str(rear_v.veh_id))
                     if h_base is None and spacetime_gaps and len(spacetime_gaps) >= n - 1:
-                        h_base = float(spacetime_gaps[i])
-                    
+                        try:
+                            h_base = float(spacetime_gaps[i])
+                        except Exception:
+                            h_base = None
+
                     if h_base is not None:
-                        # Corrected: Relative delay (rear delay - front delay)
-                        # Modified per user request: K * (delay_rear/(nom_rear+0.1) - delay_front/(nom_front+0.1))
-                        # Current best guess for K: 150 (roughly average travel time)
-                        # We will adjust K manually for testing.
-                        
-                        nominal_front = max(0.1, float(Ts[i+1]) - float(delays[i+1]) - float(t_now))
-                        nominal_rear = max(0.1, float(Ts[i]) - float(delays[i]) - float(t_now))
-                        
-                        k_coef = 200
-                        
-                        ratio_rear = float(delays[i]) / (nominal_rear + 0.1)
-                        ratio_front = float(delays[i+1]) / (nominal_front + 0.1)
-                        
-                        # Linear difference logic: K * (ratio_rear - ratio_front)
-                        adjustment = max(-50.0, min(50.0, k_coef * (ratio_rear - ratio_front)))
-                        
-                        headways_control.append(max(0.0, float(h_base) + adjustment))
+                        h_pred = float(h_base) + float(delays[i]) - float(delays[i + 1])
+                        headways_control.append(max(0.0, float(h_pred)))
                     else:
-                        # Fallback for control: use local safety gap
+                        # Fallback: use local stopline headway.
                         headways_control.append(h_safety)
 
-                # 2. Boundary gap
-                head_v = vehicles_sorted[-1]
-                head_id = str(head_v.veh_id)
+                # 2) Boundary gap for the head vehicle (may be outside this TLS group).
+                # This is crucial for single-vehicle ticks: without it, the objective becomes flat and
+                # the solver may output effectively random speed commands.
+                head_id = str(vehicles_sorted[-1].veh_id)
                 h_external_base = None
-                if snapshot.global_spacetime_gaps and head_id in snapshot.global_spacetime_gaps:
-                    h_external_base = float(snapshot.global_spacetime_gaps[head_id])
-                elif spacetime_gaps and len(spacetime_gaps) == n:
-                    h_external_base = float(spacetime_gaps[-1])
-                
+                if snapshot.global_spacetime_gaps:
+                    h_external_base = snapshot.global_spacetime_gaps.get(head_id)
+                if h_external_base is None and spacetime_gaps and len(spacetime_gaps) == n:
+                    try:
+                        h_external_base = float(spacetime_gaps[-1])
+                    except Exception:
+                        h_external_base = None
+                if h_external_base is None and n == 1:
+                    # If headway is not observable yet, prefer "no delay" to avoid destabilizing noise.
+                    h_external_base = float(cfg.H_target)
                 if h_external_base is not None:
-                    headways_control.append(max(0.0, h_external_base + float(delays[-1])))
+                    # Assume the (unknown) front-vehicle delay is ~0 for this local decision.
+                    headways_control.append(max(0.0, float(h_external_base) + float(delays[-1])))
                 
                 headway_violation = sum(max(0.0, float(cfg.h_min) - h) for h in headways_safety)
                 ring_headway_violation = 0.0
-                if len(headways_control) == n and n >= 2:
-                    h_ring = float(headways_control[-1])
-                    ring_headway_violation = max(0.0, float(cfg.h_min) - h_ring)
+                # if len(headways_control) == n and n >= 2:
+                #     h_ring = float(headways_control[-1])
+                #     ring_headway_violation = max(0.0, float(cfg.h_min) - h_ring)
                 align = 0.0
                 for h in headways_control:
                     align += (h - float(cfg.H_target)) ** 2
@@ -293,9 +288,9 @@ def l2_decide(snapshot: Snapshot, candidates: List[VehicleCandidates], ctx: L2Co
                 # Balance: penalize difference between adjacent headways
                 balance = 0.0
                 if len(headways_control) > 1:
-                     avg = sum(headways_control) / len(headways_control)
-                     balance = sum((h - avg) ** 2 for h in headways_control)
-                     # Or adjacent: sum((headways[i] - headways[i+1])**2)
+                    avg = sum(headways_control) / len(headways_control)
+                    balance = sum((h - avg) ** 2 for h in headways_control)
+                    # Or adjacent: sum((headways[i] - headways[i+1])**2)
 
 
                 dwell_list = [
@@ -360,17 +355,21 @@ def l2_decide(snapshot: Snapshot, candidates: List[VehicleCandidates], ctx: L2Co
                         dist = max(0.0, float(v.dist_to_stopline))
                         v_implied = dist / travel_time
                         speed_guidance_cost = (v_implied - target_v) ** 2
+                        # print(f"[DEBUG_SPEED] Guidance: action={action}, dt={delta_t:.2f}, T={float(Ts[0]):.2f}, "
+                              # f"travel={travel_time:.2f}, dist={dist:.2f}, v_implied={v_implied:.2f} m/s, cost={speed_guidance_cost:.4f}")
 
                 J = (
                     w_align * float(align)
                     + w_balance * float(balance)
                     + w_signal * float(signal_cost)
                     + w_dwell * float(dwell_sum)
-                    + float(switch_cost)
-                    + float(exec_penalty)
+                    # + float(switch_cost)  <-- DISABLED per user request
+                    # + float(exec_penalty) <-- DISABLED per user request
                     + float(penalty)
-                    + w_speed_guidance * float(speed_guidance_cost)
+                    # + w_speed_guidance * float(speed_guidance_cost) <-- DISABLED per user request
                 )
+
+
 
                 infeasible = bool(order_violation > 1e-9 or headway_violation > 1e-9)
 
@@ -414,6 +413,21 @@ def l2_decide(snapshot: Snapshot, candidates: List[VehicleCandidates], ctx: L2Co
                 if best is None or float(J) < float(best[0]):
                     best = (float(J), plan)
                     best_notes = []
+                    
+                # [DEBUG_L2_DECISION]
+                # Log a few interesting candidates (e.g. valid ones) to help explainability
+                # if n == 3 and vehicles_sorted[0].veh_id == "bus_3": (sample filter)
+                # [DEBUG_L2_DECISION]
+                # Log a few interesting candidates (e.g. valid ones) to help explainability
+                # if n == 3 and vehicles_sorted[0].veh_id == "bus_3": (sample filter)
+                if False: # simplify: log everything for small scenarios
+                     v = vehicles_sorted[0]
+                     t_travel = float(Ts[0]) - float(t_now) - float(dwell_list[0])
+                     speed_implied = float(v.dist_to_stopline) / t_travel if t_travel > 0.1 else 0.0
+                     # Detailed log for diagnosis
+                     print(f"[L2_SCAN] Action={action} dt={delta_t:.1f} v_implied={speed_implied:.1f} m/s "
+                           f"Headways={headways_control} J={J:.2f} (Align={align:.2f} Bal={balance:.2f} Pen={penalty:.2f}) "
+                           f"H_base={[snapshot.global_spacetime_gaps.get(str(x.veh_id), -1) for x in vehicles_sorted]}")
 
     if best is None:
         # Global fallback: no action produced any candidates for at least one vehicle.
@@ -421,6 +435,11 @@ def l2_decide(snapshot: Snapshot, candidates: List[VehicleCandidates], ctx: L2Co
             "L2 fallback: no feasible candidate under any action; using KEEP with kinematic ETA order.",
             "Headway is computed as positive using T[i]-T[i+1] where vehicles are indexed tail->head.",
         ]
+        if n == 1:
+             # print(f"[DEBUG_SPEED] FALLBACK TRIGGERED for single bus {vehicles_sorted[0].veh_id}")
+             pass
+
+
         # naive kinematic ETA based on current speed, clamped to [v_min,v_max]
         def eta(v: VehicleState) -> float:
             v_ref = max(float(cfg.v_min), min(float(cfg.v_max), max(float(v.speed), 0.1)))
@@ -458,21 +477,24 @@ def l2_decide(snapshot: Snapshot, candidates: List[VehicleCandidates], ctx: L2Co
                     h_base = float(spacetime_gaps[i])
                 
                 if h_base is not None:
-                     # Control: global + relative delay
-                    headways_control.append(max(0.0, float(h_base) + float(delays[i]) - float(delays[i+1])))
+                    # Control: global + relative delay
+                    headways_control.append(max(0.0, float(h_base) + float(delays[i]) - float(delays[i + 1])))
                 else:
                     headways_control.append(h_safety)
 
-            # Boundary gap fallback
+            # Boundary gap fallback (head vehicle -> next front vehicle, may be outside this TLS group).
+            head_id = str(vehicles_sorted[-1].veh_id)
             h_base = None
-            if snapshot.global_spacetime_gaps and str(vehicles_sorted[n - 1].veh_id) in snapshot.global_spacetime_gaps:
-                h_base = float(snapshot.global_spacetime_gaps[str(vehicles_sorted[n - 1].veh_id)])
-            elif spacetime_gaps and len(spacetime_gaps) == n:
-                h_base = float(spacetime_gaps[n - 1])
-            
+            if snapshot.global_spacetime_gaps:
+                h_base = snapshot.global_spacetime_gaps.get(head_id)
+            if h_base is None and spacetime_gaps and len(spacetime_gaps) == n:
+                try:
+                    h_base = float(spacetime_gaps[-1])
+                except Exception:
+                    h_base = None
             if h_base is not None:
-                headways_control.append(max(0.0, h_base + float(delays[-1])))
-            
+                headways_control.append(max(0.0, float(h_base) + float(delays[-1])))
+
             # For Plan output, we use the control headways as they represent the "global" state
             headways = headways_control
         else:
@@ -520,6 +542,17 @@ def l2_decide(snapshot: Snapshot, candidates: List[VehicleCandidates], ctx: L2Co
     )
     plan.notes.extend(["车辆列表定义为尾->首，为保证 headway 为正，本实现使用约束：T[i] >= T[i+1]。"])
     plan.notes.extend(best_notes)
+    
+    # if n == 1:
+    #      v_plan = plan.per_vehicle[0]
+    #      # rough check of implicit speed in plan
+    #      v_state = vehicles_sorted[0]
+    #      dist = float(v_state.dist_to_stopline)
+    #      travel = float(v_plan.target_toa) - t_now - float(v_plan.extra_dwell_cmd)
+    #      spd = dist/travel if travel > 0.1 else 0.0
+    #      print(f"[DEBUG_SPEED] L2 Decision: cost={best[0]:.4f}, target_toa={v_plan.target_toa:.2f}, "
+    #            f"dwell={v_plan.extra_dwell_cmd:.2f}, implied_v={spd:.2f} m/s")
+
     return plan
 
 
@@ -688,16 +721,17 @@ def l2_decide_global(
                 else:
                     headways_control.append(h_safety)
 
-            head_v = vehicles_sorted[-1]
-            head_id = str(head_v.veh_id)
-            h_external_base = None
-            if snapshot.global_spacetime_gaps and head_id in snapshot.global_spacetime_gaps:
-                h_external_base = float(snapshot.global_spacetime_gaps[head_id])
-            elif spacetime_gaps and len(spacetime_gaps) == n:
-                h_external_base = float(spacetime_gaps[-1])
-            if h_external_base is not None:
-                headways_control.append(max(0.0, h_external_base + float(delays[-1])))
-
+            # Boundary gap (DISABLED)
+            # head_v = vehicles_sorted[-1]
+            # head_id = str(head_v.veh_id)
+            # h_external_base = None
+            # if snapshot.global_spacetime_gaps and head_id in snapshot.global_spacetime_gaps:
+            #     h_external_base = float(snapshot.global_spacetime_gaps[head_id])
+            # elif spacetime_gaps and len(spacetime_gaps) == n:
+            #     h_external_base = float(spacetime_gaps[-1])
+            # if h_external_base is not None:
+            #     headways_control.append(max(0.0, h_external_base + float(delays[-1])))
+            
             headway_violation = sum(max(0.0, float(cfg.h_min) - h) for h in headways_safety)
 
             align = 0.0
@@ -848,3 +882,184 @@ def plan_network_global(
     """Global L2 entry: per-vehicle signal actions + global headway objective."""
     ctx = l2_perceive(snapshot, prev_plan)
     return l2_decide_global(snapshot, candidates, ctx, spacetime_gaps=spacetime_gaps)
+
+
+def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> Plan:
+    """Fleet-level headway controller (adjacent-only).
+
+    This is a global, bidirectional speed-guidance policy that operates on the full fleet
+    ordered tail->head along the loop. It intentionally does NOT attempt traffic-light micro
+    adjustment (signal_action is always KEEP) and it does not depend on L1 candidates.
+
+    Important:
+      - This controller ONLY considers adjacent headways (i -> i+1). It does NOT include the
+        head->tail ring closure gap, by user request.
+
+    Control variable:
+      - per-vehicle desired speed (bounded by [v_min, v_max])
+      - optional extra dwell when the vehicle is currently at a stop
+
+    Headway model (projection, ring-consistent):
+      - Distance gaps are computed from global_distance and route_length.
+      - A nominal speed v_nom is derived from (route_length, H_target, n) and clamped to [v_min, v_max].
+      - Projected headway h_i = gap_i / v_nom (seconds).
+      - One-step prediction: h'_i = h_i + (v_front - v_rear) * dt / v_nom.
+    """
+    cfg = snapshot.config
+    t_now = float(snapshot.t_now)
+    dt = max(float(cfg.time_step), _EPS)
+
+    vehicles: List[VehicleState] = sorted(snapshot.vehicles, key=lambda v: int(v.order_index))
+    n = len(vehicles)
+    if n <= 0:
+        raise ValueError("snapshot.vehicles must be non-empty")
+
+    # Nominal speed for headway projection (clamped).
+    loop_len = max(1.0, float(getattr(cfg, "route_length", 0.0) or 0.0))
+    v_nom_raw = loop_len / max(float(n) * float(cfg.H_target), _EPS)
+    v_nom = float(max(float(cfg.v_min), min(float(cfg.v_max), float(v_nom_raw))))
+    v_nom = max(v_nom, 1.0)  # avoid numerical issues in very small loops
+
+    # Current projected headways between adjacent buses (length n-1).
+    # Note: intentionally do NOT include the ring-closure gap (head->tail). This matches
+    # the "adjacent-only" headway equalization requirement.
+    dists = [float(getattr(v, "global_distance", 0.0)) for v in vehicles]
+    gaps_m: List[float] = []
+    for i in range(max(0, n - 1)):
+        # Always take modulo to keep gaps consistent even when odometers differ by > 1 loop.
+        gap = (float(dists[i + 1]) - float(dists[i])) % float(loop_len)
+        gaps_m.append(float(gap))
+
+    headways_geom = [float(g) / float(v_nom) for g in gaps_m]
+
+    # Prefer true spacetime headways (seconds) if provided.
+    # Convention: snapshot.global_spacetime_gaps maps {rear_bus_id: headway_to_front_in_seconds}.
+    headways_meas: List[float] = []
+    headways_src: List[str] = []
+    for i in range(len(headways_geom)):
+        rear_id = str(vehicles[i].veh_id)
+        h_val: Optional[float] = None
+        if snapshot.global_spacetime_gaps:
+            try:
+                raw = snapshot.global_spacetime_gaps.get(rear_id)
+                if raw is not None and float(raw) >= 0.0:
+                    h_val = float(raw)
+            except Exception:
+                h_val = None
+
+        if h_val is None:
+            headways_meas.append(float(headways_geom[i]))
+            headways_src.append("geom")
+        else:
+            headways_meas.append(float(h_val))
+            headways_src.append("meas")
+
+    # Speed preference: current speed (clipped to controller bounds).
+    v_pref: List[float] = []
+    for v in vehicles:
+        v0 = max(0.0, float(v.speed))
+        v_pref.append(float(max(float(cfg.v_min), min(float(cfg.v_max), float(v0)))))
+
+    v_avg = sum(v_pref) / max(1, len(v_pref))
+    v_range = max(0.1, float(cfg.v_max) - float(cfg.v_min))
+    # Gains convert headway error (s) into a speed correction (m/s).
+    # Heuristic: prioritize catching up to the front (k_front) slightly more than waiting for the rear (k_rear),
+    # otherwise the middle vehicle can get "stuck" at v_min when both adjacent headways are too large.
+    k_gain = 0.8 * v_range / max(float(cfg.H_target), 1.0)
+    k_front = float(k_gain)
+    k_rear = float(0.6 * k_gain)
+
+    # Bidirectional adjacent-only speed guidance:
+    # - If your front headway is too large, speed up (catch up).
+    # - If your rear headway is too large, slow down (wait for rear).
+    errors = [float(h) - float(cfg.H_target) for h in headways_meas]
+    v_best: List[float] = []
+    for i in range(n):
+        e_front = float(errors[i]) if i < len(errors) else 0.0
+        e_rear = float(errors[i - 1]) if i - 1 >= 0 else 0.0
+        v_des = float(v_avg) + float(k_front) * float(e_front) - float(k_rear) * float(e_rear)
+
+        # Light smoothing to reduce jitter (by vehicle id).
+        if prev_plan is not None:
+            try:
+                prev_by_id = {str(vp.veh_id): float(vp.target_speed) for vp in prev_plan.per_vehicle}
+                if str(vehicles[i].veh_id) in prev_by_id:
+                    v_des = 0.7 * float(v_des) + 0.3 * float(prev_by_id[str(vehicles[i].veh_id)])
+            except Exception:
+                pass
+
+        v_best.append(float(max(float(cfg.v_min), min(float(cfg.v_max), float(v_des)))))
+
+    # For reporting/debug, the "current" headways are the measured ones we are controlling against.
+    h_best = [float(h) for h in headways_meas]
+    avg_h = sum(h_best) / max(1, len(h_best))
+    align = sum((float(h) - float(cfg.H_target)) ** 2 for h in h_best)
+    balance = sum((float(h) - float(avg_h)) ** 2 for h in h_best)
+    J_best = float(3.0 * float(balance) + 1.0 * float(align))
+
+    # Optional stop holdback (only effective when vehicle.at_stop).
+    extra_dwell: List[float] = [0.0 for _ in range(n)]
+    hold_threshold = 2.0  # seconds
+    for i, v in enumerate(vehicles):
+        if not bool(v.at_stop):
+            continue
+        slack = max(0.0, float(cfg.max_extra_dwell) - float(v.dwell_elapsed))
+        if slack <= 1e-6:
+            continue
+        # Holdback reacts to the gap to the immediate rear bus (i-1 -> i).
+        # Tail vehicle has no "rear" in the adjacent-only chain.
+        if i <= 0 or not headways_meas:
+            continue
+        behind = float(headways_meas[i - 1])
+        err = float(behind) - float(cfg.H_target)
+        if err > float(hold_threshold):
+            # Extend at most one controller tick per decision (accumulates across ticks if needed).
+            extra_dwell[i] = float(min(slack, dt))
+
+    # Convert desired speeds to per-vehicle ToA using the provided dist_to_stopline as a control horizon.
+    # (The execution layer will further clamp by accel/jerk/safety.)
+    per_vehicle: List[VehiclePlan] = []
+    for i, v in enumerate(vehicles):
+        dist_h = max(1.0, float(v.dist_to_stopline))
+        v_des = max(float(cfg.v_min), min(float(cfg.v_max), float(v_best[i])))
+        t_travel = dist_h / max(float(v_des), _EPS)
+        # Important: target_toa should include extra_dwell so L0 doesn't "compensate" by speeding up after holding.
+        target_toa = float(t_now) + float(extra_dwell[i]) + float(t_travel)
+
+        per_vehicle.append(
+            VehiclePlan(
+                veh_id=str(v.veh_id),
+                target_toa=float(target_toa),
+                target_speed=float(v_des),
+                target_accel=0.0,
+                extra_dwell_cmd=float(extra_dwell[i]),
+                exec_speed_cmd=0.0,
+                exec_mode="PENDING",
+            )
+        )
+
+    return Plan(
+        t_now=float(t_now),
+        intersection_id=str(snapshot.intersection_id),
+        signal_action=SignalAction(action="KEEP", delta_t=0.0, cost=0.0),
+        per_vehicle=per_vehicle,
+        predicted_headways=[float(h) for h in h_best],
+        objective_breakdown={
+            "J_total": float(J_best),
+            "align": float(align),
+            "balance": float(balance),
+            "v_nom": float(v_nom),
+            "v_avg": float(v_avg),
+            "k_front": float(k_front),
+            "k_rear": float(k_rear),
+        },
+        infeasible_flag=False,
+        notes=["Fleet-global controller: adjacent headway balance + target tracking."],
+        debug={
+            "gaps_m": [float(g) for g in gaps_m],
+            "headways_geom": [float(h) for h in headways_geom],
+            "headways_meas": [float(h) for h in headways_meas],
+            "headways_source": list(headways_src),
+            "speeds_des": [float(v) for v in v_best],
+        },
+    )

@@ -31,6 +31,8 @@ class RealtimeHeadway:
     distance_gap: float  # 空间间隔 (米)
     time_gap: float      # 时间间隔 (秒)，优先使用时空车头时距
     spacetime_headway: float = -1.0  # 时空车头时距 (秒)
+    projected_headway: float = -1.0  # 投影时距 (秒)，例如 gap/v_nom（用于对比或控制代理）
+    headway_source: str = ""  # "spacetime" / "station" / ""
 
 
 @dataclass
@@ -285,6 +287,8 @@ class MetricsCollector:
         spacetime = float(kwargs.get('spacetime_headway', -1.0))
         if spacetime < 0.0:
             return
+        projected = float(kwargs.get("projected_headway", -1.0))
+        source = str(kwargs.get("headway_source", ""))
         time_gap = spacetime
 
         self.realtime_headways.append(RealtimeHeadway(
@@ -293,7 +297,9 @@ class MetricsCollector:
             rear_bus=rear_bus,
             distance_gap=distance_gap,
             time_gap=min(time_gap, 9999.0),  # 限制最大值避免无穷大
-            spacetime_headway=spacetime
+            spacetime_headway=spacetime,
+            projected_headway=projected,
+            headway_source=source,
         ))
 
     def record_stop_event(self, event: StopEvent):
@@ -318,9 +324,11 @@ class MetricsCollector:
             pair_key = f"{hw.rear_bus}->{hw.front_bus}"
             by_pair[pair_key].append(hw)
 
-        # 计算统计
-        all_time_gaps = [hw.time_gap for hw in self.realtime_headways if hw.time_gap < 9999]
-        all_dist_gaps = [hw.distance_gap for hw in self.realtime_headways]
+        # 计算统计：只统计相邻对（排除环回 head->tail），避免与可视化/优化口径不一致
+        valid_pairs = {"bus_2->bus_1", "bus_3->bus_2"}
+        valid_headways = [hw for hw in self.realtime_headways if f"{hw.rear_bus}->{hw.front_bus}" in valid_pairs]
+        all_time_gaps = [hw.time_gap for hw in valid_headways if hw.time_gap < 9999]
+        all_dist_gaps = [hw.distance_gap for hw in valid_headways]
 
         pair_stats = {}
         for pair_key, hws in by_pair.items():
@@ -335,7 +343,7 @@ class MetricsCollector:
             }
 
         return {
-            'count': len(self.realtime_headways),
+            'count': len(valid_headways),
             'time_gap_mean': sum(all_time_gaps) / len(all_time_gaps) if all_time_gaps else 0,
             'time_gap_std': self._calc_std(all_time_gaps) if all_time_gaps else 0,
             'distance_gap_mean': sum(all_dist_gaps) / len(all_dist_gaps) if all_dist_gaps else 0,
@@ -366,6 +374,16 @@ class MetricsCollector:
                 curr_bus = sorted_arrivals[i][0]
                 if str(prev_bus) == str(curr_bus):
                     continue
+
+                # 只统计相邻对（排除环回 bus_3->bus_1）
+                is_valid = False
+                if str(prev_bus) == "bus_1" and str(curr_bus) == "bus_2":
+                    is_valid = True
+                elif str(prev_bus) == "bus_2" and str(curr_bus) == "bus_3":
+                    is_valid = True
+                if not is_valid:
+                    continue
+
                 headway = float(sorted_arrivals[i][1]) - float(sorted_arrivals[i - 1][1])
                 headways.append(headway)
                 station_headways.append({

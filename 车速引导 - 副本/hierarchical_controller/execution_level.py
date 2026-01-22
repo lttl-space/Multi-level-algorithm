@@ -69,8 +69,11 @@ def l0_decide_vehicle(
         allowed_dwell = max(0.0, float(cfg.max_extra_dwell) - float(vehicle.dwell_elapsed))
     dwell = float(extra_dwell_cmd) if bool(vehicle.at_stop) else 0.0
     dwell = _clip(dwell, 0.0, allowed_dwell)
-
-    time_to_go = float(target_toa) - (t_now + dwell)
+    
+    # [FIX] time_to_go must be PURE TRAVEL TIME. 
+    # Target_ToA includes pending_stop_duration (base service time), so we must subtract it.
+    pending_stop = float(getattr(vehicle, "pending_stop_duration", 0.0))
+    time_to_go = float(target_toa) - (t_now + dwell) - pending_stop
     infeasible_time = False
     if time_to_go <= _EPS:
         infeasible_time = True

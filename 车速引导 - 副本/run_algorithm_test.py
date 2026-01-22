@@ -503,6 +503,13 @@ def main():
     parser.add_argument("--min-speed", type=float, default=2.78, help="Min guided speed (m/s). Default: 2.78 m/s = 10 km/h.")
     parser.add_argument("--max-speed", type=float, default=5.56, help="Max guided speed (m/s). Default: 5.56 m/s = 20 km/h.")
     parser.add_argument("--control-time", type=int, default=10, help="Signal control horizon (s) for the algorithm.")
+    parser.add_argument(
+        "--control-mode",
+        type=str,
+        choices=("global", "local"),
+        default="global",
+        help="Control mode: global=fleet headway equalization, local=per-intersection hierarchical optimization.",
+    )
 
     # Hierarchical controller knobs
     parser.add_argument("--a-min", type=float, default=-2.5, help="Min acceleration (m/s^2) for hierarchical controller.")
@@ -773,6 +780,7 @@ def main():
                 pass
 
         sumo_process = _start_sumo(
+
             sumocfg_path=sumocfg_path,
             step_length=args.step_length,
             gui=not args.nogui,
@@ -1010,10 +1018,12 @@ def main():
                     # Start repeated dwell control (only once per loop for each stop)
                     if inside and (stop_id not in served_stops_in_loop[bus_id]) and (bus_id not in stop_wait_until):
                         served_stops_in_loop[bus_id].add(stop_id)
-                        collector.record_planned_stop(bus_id, stop_duration_s)
-                        stop_wait_until[bus_id] = sim_time + stop_duration_s
+
+                        collector.record_planned_stop(bus_id, float(stop_duration_s))
+                        stop_wait_until[bus_id] = sim_time + float(stop_duration_s)
                         stop_waiting_at[bus_id] = stop_id
                         stop_wait_started_at[bus_id] = sim_time
+
 
                 # Traffic light pass detection (rough)
                 try:
@@ -1247,6 +1257,8 @@ def main():
 
             # Update global trajectory history (for spacetime headways).
             global_spacetime_gaps: Dict[str, float] = {}
+            realtime_spacetime_gaps: Dict[str, float] = {}
+            realtime_headway_source: Dict[str, str] = {}
             for bus_id, dist in bus_distances.items():
                 if dist is None or float(dist) < 0:
                     continue
@@ -1265,40 +1277,39 @@ def main():
                     time=float(sim_time),
                     rear_dist=float(rear_dist),
                 )
+                # 真实“时空车头时距”：前车通过后车当前位置（rear_dist）的时间与当前时刻的差
+                # H = T_now - T_front_pass(rear_dist)
+                h_true = -1.0
+                h_station = -1.0
+                source = "missing"
                 if h_s >= 0.0:
-                    global_spacetime_gaps[str(rear_bus)] = float(h_s)
+                    h_true = float(h_s)
+                    source = "spacetime"
                 else:
-                    h_station = collector.get_latest_station_headway(
-                        rear_bus_id=str(rear_bus),
-                        front_bus_id=str(front_bus),
+                    h_station = float(
+                        collector.get_latest_station_headway(
+                            rear_bus_id=str(rear_bus),
+                            front_bus_id=str(front_bus),
+                        )
                     )
                     if h_station >= 0.0:
-                        global_spacetime_gaps[str(rear_bus)] = float(h_station)
+                        h_true = float(h_station)
+                        source = "station"
+                if h_true >= 0.0:
+                    realtime_spacetime_gaps[str(rear_bus)] = float(h_true)
+                    realtime_headway_source[str(rear_bus)] = str(source)
 
-            # Ring headway (head -> tail, wrap by loop length) if possible.
-            if len(ordered_buses) >= 2:
-                head_bus = ordered_buses[-1]
-                tail_bus = ordered_buses[0]
-                head_dist = bus_distances.get(head_bus, -1)
-                loop_len = float(route_length) if float(route_length) > 1.0 else float(args.route_length)
-                h_ring = -1.0
-                if head_dist is not None and float(head_dist) >= loop_len - 1e-6 and loop_len > 1.0:
-                    target_dist = float(head_dist) - float(loop_len)
-                    h_ring = collector.calculate_spacetime_headway(
-                        rear_bus_id=str(head_bus),
-                        front_bus_id=str(tail_bus),
-                        time=float(sim_time),
-                        rear_dist=float(target_dist),
-                    )
-                    if h_ring >= 0.0:
-                        global_spacetime_gaps[str(head_bus)] = float(h_ring)
-                if h_ring < 0.0:
-                    h_station = collector.get_latest_station_headway(
-                        rear_bus_id=str(head_bus),
-                        front_bus_id=str(tail_bus),
-                    )
-                    if h_station >= 0.0:
-                        global_spacetime_gaps[str(head_bus)] = float(h_station)
+                # 控制用“投影头时距”（不是轨迹预测，只是把空间间隔按一个名义速度换算成秒）：
+                # H_proj = gap_dist / v_nom。这里 v_nom 取 args.max_speed。
+                v_nom = float(args.max_speed)  # 20km/h ~ 5.56m/s
+                if rear_dist >= 0 and bus_distances.get(front_bus) is not None:
+                    front_dist = bus_distances[front_bus]
+                    gap = float(front_dist) - float(rear_dist)
+                    h_proj = gap / max(1.0, v_nom)
+                    global_spacetime_gaps[str(rear_bus)] = float(h_proj)
+                elif h_true >= 0.0:
+                    # 回退：没有 gap 则用真实时距（仅用于可观测/防空值）
+                    global_spacetime_gaps[str(rear_bus)] = float(h_true)
 
             # Record realtime headways (distance gap between consecutive buses)
             # ordered_buses: index 0 = tail (rear), index -1 = head (front)
@@ -1317,317 +1328,421 @@ def main():
                         rear_bus=rear_bus,
                         distance_gap=distance_gap,
                         rear_bus_speed=rear_speed,
-                        spacetime_headway=global_spacetime_gaps.get(str(rear_bus), -1.0),
-                    )
-            
-            # 2. Ring pair: Head -> Tail (Wrapped around loop)
-            # Front is Tail(0), Rear is Head(-1).
-            # Gap = (Front - Rear) % L
-            if len(ordered_buses) >= 2:
-                rear_bus_ring = ordered_buses[-1] # Head
-                front_bus_ring = ordered_buses[0] # Tail
-                rear_dist = bus_distances.get(rear_bus_ring, -1)
-                front_dist = bus_distances.get(front_bus_ring, -1)
-                
-                if rear_dist >= 0 and front_dist >= 0:
-                    loop_len = float(route_length) if float(route_length) > 1.0 else float(args.route_length)
-                    distance_gap_ring = (front_dist - rear_dist) % float(loop_len)
-                    # Correct for cases where modulo might not capture full wrap if mismatch is large? 
-                    # Assuming they are on the "same" relative cycle roughly. 
-                    # Python % is robust for negative numbers.
-                    
-                    rear_speed_ring = speed_list[-1] if len(speed_list) > 0 else 0.1
-                    collector.record_realtime_headway(
-                        time=sim_time,
-                        front_bus=front_bus_ring,
-                        rear_bus=rear_bus_ring,
-                        distance_gap=distance_gap_ring,
-                        rear_bus_speed=rear_speed_ring,
-                        spacetime_headway=global_spacetime_gaps.get(str(rear_bus_ring), -1.0),
+                        spacetime_headway=realtime_spacetime_gaps.get(str(rear_bus), -1.0),
+                        projected_headway=global_spacetime_gaps.get(str(rear_bus), -1.0),
+                        headway_source=realtime_headway_source.get(str(rear_bus), ""),
                     )
             hier_per_bus_plan: Dict[str, Dict[str, object]] = {}
             hier_signal_plan_by_tl: Dict[str, Dict[str, object]] = {}
             hier_extra_dwell_by_bus: Dict[str, float] = {}
 
-            # Build per-intersection snapshots (one intersection => one global signal action).
+            # Build snapshots and compute plans.
+            # - local mode: per-intersection hierarchical optimization
+            # - global mode: single fleet-level optimization (adjacent headway control)
             recommendations: Dict[str, Tuple[float, object, float]] = {}
-            bus_data: Dict[str, Dict[str, object]] = {}
-            buses_by_tl: Dict[str, List[str]] = defaultdict(list)
-            global_headways_map: Dict[str, float] = dict(global_spacetime_gaps)
+            global_headways_map_ctrl: Dict[str, float] = dict(global_spacetime_gaps)  # projected (gap/v_nom)
+            global_headways_map_true: Dict[str, float] = dict(realtime_spacetime_gaps)  # true spacetime/station headway
+            global_headways_map: Dict[str, float] = dict(global_headways_map_ctrl)
+            global_headways_map.update(global_headways_map_true)
 
-            for i, bus_id in enumerate(ordered_buses):
-                tls_meta = next_tls_for_bus.get(bus_id)
-                if not tls_meta:
-                    recommendations[bus_id] = (float(args.max_speed), "KEEP", 0.0)
-                    continue
+            if str(args.control_mode) == "global":
+                # Control horizon distance (meters) used only to translate speed setpoints into ToA for L0.
+                dist_horizon = float(max(30.0, float(args.max_speed) * float(args.control_time)))
 
-                tl_id, tl_index, tl_dist = tls_meta
-                if i >= len(tl_info_list) or not tl_info_list[i]:
-                    record_quality(
-                        "hier_no_tl_info",
-                        message=f"{bus_id}: has nextTLS={tl_id} but tl_info missing",
-                        data={"bus_id": bus_id, "next_tls": tls_meta},
-                        severity="warn",
-                    )
-                    recommendations[bus_id] = (float(args.max_speed), "KEEP", 0.0)
-                    continue
+                vehicles_global: List[HierVehicleState] = []
+                for i, bus_id in enumerate(ordered_buses):
+                    at_stop = bus_id in stop_wait_until
+                    dwell_elapsed = 0.0
+                    if at_stop:
+                        dwell_elapsed = float(sim_time) - float(stop_wait_started_at.get(bus_id, sim_time))
+                        dwell_elapsed = max(0.0, dwell_elapsed)
 
-                cycle_s, green_ratio, phase_s, *optional_conf = tl_info_list[i][0]
-                confidence = float(optional_conf[0]) if optional_conf else 1.0
-
-                cycle_s = float(cycle_s) if is_finite_number(cycle_s) and float(cycle_s) > 0 else 72.0
-                green_ratio = float(green_ratio) if is_finite_number(green_ratio) else 0.5
-                green_ratio = float(max(0.0, min(1.0, green_ratio)))
-                phase_s = float(phase_s) if is_finite_number(phase_s) else 0.0
-                phase_s = float(max(0.0, min(float(cycle_s), phase_s)))
-
-                green_time = float(cycle_s) * float(green_ratio)
-                if green_time <= 1e-3:
-                    # fallback: ensure a non-zero window for controller stability
-                    record_quality(
-                        "hier_green_time_too_small",
-                        message=f"{bus_id}: green_time too small (ratio={green_ratio}), using 0.5 fallback",
-                        data={"bus_id": bus_id, "cycle_s": cycle_s, "green_ratio": green_ratio, "phase_s": phase_s},
-                        severity="warn",
-                    )
-                    green_ratio = 0.5
-                    green_time = float(cycle_s) * float(green_ratio)
-
-                green_start_abs = float(sim_time) - float(phase_s)
-                green_end_abs = float(green_start_abs) + float(green_time)
-
-                at_stop = bus_id in stop_wait_until
-                dwell_elapsed = 0.0
-                if at_stop:
-                    dwell_elapsed = float(sim_time) - float(stop_wait_started_at.get(bus_id, sim_time))
-                    dwell_elapsed = max(0.0, dwell_elapsed)
-
-                accel_val = None
-                try:
-                    if hasattr(traci.vehicle, "getAcceleration"):
-                        accel_val = float(traci.vehicle.getAcceleration(bus_id))
-                except traci.exceptions.TraCIException:
                     accel_val = None
+                    try:
+                        if hasattr(traci.vehicle, "getAcceleration"):
+                            accel_val = float(traci.vehicle.getAcceleration(bus_id))
+                    except traci.exceptions.TraCIException:
+                        accel_val = None
 
-                front_gap = None
-                front_rel_speed = None
-                try:
-                    leader = traci.vehicle.getLeader(bus_id, 200.0)
-                    if leader:
-                        leader_id = str(leader[0])
-                        front_gap = float(leader[1])
-                        try:
-                            leader_speed = float(traci.vehicle.getSpeed(leader_id))
-                            self_speed = float(traci.vehicle.getSpeed(bus_id))
-                            front_rel_speed = leader_speed - self_speed
-                        except traci.exceptions.TraCIException:
-                            front_rel_speed = None
-                except traci.exceptions.TraCIException:
-                    pass
+                    front_gap = None
+                    front_rel_speed = None
+                    try:
+                        leader = traci.vehicle.getLeader(bus_id, 200.0)
+                        if leader:
+                            leader_id = str(leader[0])
+                            front_gap = float(leader[1])
+                            try:
+                                leader_speed = float(traci.vehicle.getSpeed(leader_id))
+                                self_speed = float(traci.vehicle.getSpeed(bus_id))
+                                front_rel_speed = leader_speed - self_speed
+                            except traci.exceptions.TraCIException:
+                                front_rel_speed = None
+                    except traci.exceptions.TraCIException:
+                        pass
 
-                bus_data[bus_id] = {
-                    "tl_id": str(tl_id),
-                    "tl_index": int(tl_index),
-                    "tl_dist": float(tl_dist),
-                    "signal": HierSignalState(
-                        cycle=float(cycle_s),
-                        green_start_abs=float(green_start_abs),
-                        green_end_abs=float(green_end_abs),
-                        phase_note=None,
-                        confidence=confidence,
-                    ),
-                    "vehicle": HierVehicleState(
-                        veh_id=str(bus_id),
-                        order_index=0,  # filled per intersection group
-                        dist_to_stopline=float(tl_dist),
-                        speed=float(speed_list[i]) if i < len(speed_list) else 0.1,
-                        accel=accel_val,
-                        at_stop=bool(at_stop),
-                        dwell_elapsed=float(dwell_elapsed),
-                        front_gap=front_gap,
-                        front_rel_speed=front_rel_speed,
-                        pending_stop_duration=float(road_info_list[i][0][1]) if i < len(road_info_list) and road_info_list[i] and len(road_info_list[i]) > 0 else 0.0,
-                    ),
-                }
-                buses_by_tl[str(tl_id)].append(bus_id)
-
-            # Run one controller instance per intersection; each intersection yields one signal action.
-            for tl_id, bus_ids in buses_by_tl.items():
-                if not bus_ids:
-                    continue
-
-                # Check tl_index consistency (assume same approach in this scenario).
-                idx_set = {int(bus_data[b]["tl_index"]) for b in bus_ids if b in bus_data}
-                if len(idx_set) != 1:
-                    record_quality(
-                        "hier_tl_index_inconsistent",
-                        message=f"TLS {tl_id}: multiple tl_index observed: {sorted(idx_set)}; disable TL control for this TLS",
-                        data={"tl_id": tl_id, "bus_ids": bus_ids, "tl_indices": sorted(idx_set)},
-                        severity="warn",
-                    )
-
-                # Use the closest bus as the reference for signal timing model
-                chosen_bus = min(bus_ids, key=lambda b: float(bus_data[b]["tl_dist"]) if b in bus_data else 1e9)
-                # Build a more accurate green-window model when possible (support non-contiguous green segments).
-                signal_state: HierSignalState = bus_data[chosen_bus]["signal"]
-                try:
-                    if hasattr(extractor, "get_green_segments_abs"):
-                        seg = extractor.get_green_segments_abs(str(tl_id), int(bus_data[chosen_bus]["tl_index"]), float(sim_time))
-                    else:
-                        seg = None
-                    if seg is not None:
-                        cycle_s, segments_abs = seg
-                        # Pick the next/current green segment as the representative single window.
-                        candidates = []
-                        for a, b in segments_abs:
-                            candidates.append((float(a), float(b)))
-                            candidates.append((float(a) + float(cycle_s), float(b) + float(cycle_s)))
-                        candidates = [x for x in candidates if float(x[1]) > float(sim_time) - 1e-6]
-                        if candidates:
-                            candidates.sort(key=lambda x: float(x[0]))
-                            rep_start, rep_end = candidates[0]
-                        else:
-                            rep_start = float(signal_state.green_start_abs)
-                            rep_end = float(signal_state.green_end_abs)
-
-                        signal_state = HierSignalState(
-                            cycle=float(cycle_s),
-                            green_start_abs=float(rep_start),
-                            green_end_abs=float(rep_end),
-                            green_segments_abs=[(float(a), float(b)) for a, b in segments_abs],
-                            phase_note=f"segments={len(segments_abs)}",
-                        )
-                except Exception:
-                    # Fallback to the simplified single-window model.
-                    signal_state = bus_data[chosen_bus]["signal"]
-
-                # Build vehicles list sorted tail->head (farther -> tail)
-                items = [(float(bus_data[b]["tl_dist"]), b) for b in bus_ids if b in bus_data]
-                items.sort(key=lambda x: x[0], reverse=True)
-                vehicles_local: List[HierVehicleState] = []
-                for local_idx, (_dist, b) in enumerate(items):
-                    base_v: HierVehicleState = bus_data[b]["vehicle"]
-                    vehicles_local.append(
+                    vehicles_global.append(
                         HierVehicleState(
-                            veh_id=str(base_v.veh_id),
-                            order_index=int(local_idx),
-                            dist_to_stopline=float(base_v.dist_to_stopline),
-                            speed=float(base_v.speed),
-                            accel=base_v.accel,
-                            at_stop=bool(base_v.at_stop),
-                            dwell_elapsed=float(base_v.dwell_elapsed),
-                            front_gap=base_v.front_gap,
-                            front_rel_speed=base_v.front_rel_speed,
-                            global_distance=float(bus_distances.get(b, 0.0)),
-                            pending_stop_duration=float(base_v.pending_stop_duration),
+                            veh_id=str(bus_id),
+                            order_index=int(i),  # global tail->head order
+                            dist_to_stopline=float(dist_horizon),
+                            speed=float(speed_list[i]) if i < len(speed_list) else 0.1,
+                            accel=accel_val,
+                            at_stop=bool(at_stop),
+                            dwell_elapsed=float(dwell_elapsed),
+                            front_gap=front_gap,
+                            front_rel_speed=front_rel_speed,
+                            global_distance=float(bus_distances.get(bus_id, 0.0)),
+                            pending_stop_duration=0.0,
                         )
                     )
 
+                # Dummy always-green signal (required by Snapshot.validate, not used by fleet-global planner).
+                cycle_dummy = 1_000_000.0
+                global_signal = HierSignalState(
+                    cycle=float(cycle_dummy),
+                    green_start_abs=float(sim_time),
+                    green_end_abs=float(sim_time) + float(cycle_dummy),
+                    phase_note="fleet_global",
+                    confidence=1.0,
+                )
+
                 try:
-                    hier_snapshot = HierSnapshot(
+                    fleet_snapshot = HierSnapshot(
                         t_now=float(sim_time),
-                        intersection_id=str(tl_id),
-                        vehicles=vehicles_local,
-                        signal=signal_state,
+                        intersection_id="FLEET",
+                        vehicles=vehicles_global,
+                        signal=global_signal,
                         config=hierarchical_config,
-                        global_spacetime_gaps=global_headways_map,
+                        # Fleet-global uses true headways when available.
+                        global_spacetime_gaps=global_headways_map_true,
                     )
-                    plan = hierarchical_controller.step(hier_snapshot)
+                    plan = hierarchical_controller.step_fleet(fleet_snapshot)
                     hier_solver_stats["plans_total"] += 1
                     if bool(getattr(plan, "infeasible_flag", False)):
                         hier_solver_stats["plans_infeasible"] += 1
-                    try:
-                        action_name = str(getattr(getattr(plan, "signal_action", None), "action", "UNKNOWN"))
-                        hier_solver_stats[f"signal_action_{action_name}"] += 1
-                        if float(getattr(getattr(plan, "signal_action", None), "delta_t", 0.0) or 0.0) > 0:
-                            hier_solver_stats["signal_adjust_used"] += 1
-                    except Exception:
-                        pass
                 except Exception as e:
                     record_quality(
                         "hier_controller_failed",
-                        message=f"TLS {tl_id}: hierarchical controller failed: {e}",
-                        data={"tl_id": tl_id, "bus_ids": bus_ids},
+                        message=f"FLEET: hierarchical controller failed: {e}",
+                        data={"bus_ids": ordered_buses},
                         severity="warn",
                     )
-                    continue
+                    plan = None
 
-                # For observability: build a coarse "adjusted green segments" view under the chosen action.
-                segs_base = list(getattr(signal_state, "green_segments_abs", None) or [])
-                if not segs_base:
-                    segs_base = [(float(signal_state.green_start_abs), float(signal_state.green_end_abs))]
-                chosen_action = str(plan.signal_action.action)
-                chosen_dt = float(plan.signal_action.delta_t)
-                segs_adj: List[Tuple[float, float]] = []
-                try:
-                    for a, b in segs_base:
-                        a0 = float(a)
-                        b0 = float(b)
-                        if chosen_action == "GREEN_EXTEND":
-                            # Only extend the currently active green segment (approximate current-phase extension).
-                            if a0 <= float(sim_time) < b0:
-                                segs_adj.append((a0, b0 + float(chosen_dt)))
-                            else:
-                                segs_adj.append((a0, b0))
-                        elif chosen_action == "GREEN_CALLBACK":
-                            # Shorten current red phase -> advance future segments earlier (approximate).
-                            if a0 > float(sim_time) + 1e-9:
-                                segs_adj.append((a0 - float(chosen_dt), b0 - float(chosen_dt)))
-                            else:
-                                segs_adj.append((a0, b0))
-                        else:
-                            segs_adj.append((a0, b0))
-                except Exception:
-                    segs_adj = []
+                if plan is not None:
+                    hier_signal_plan_by_tl["FLEET"] = {
+                        "action": str(plan.signal_action.action),
+                        "delta_t": float(plan.signal_action.delta_t),
+                        "cost": float(plan.signal_action.cost),
+                        "infeasible_flag": bool(plan.infeasible_flag),
+                        "predicted_headways": list(plan.predicted_headways),
+                        "objective_breakdown": dict(plan.objective_breakdown),
+                        "debug": plan.debug,
+                        "signal_model": {
+                            "cycle": float(global_signal.cycle),
+                            "green_start_abs": float(global_signal.green_start_abs),
+                            "green_end_abs": float(global_signal.green_end_abs),
+                            "phase_note": getattr(global_signal, "phase_note", None),
+                        },
+                    }
 
-                hier_signal_plan_by_tl[str(tl_id)] = {
-                    "action": str(plan.signal_action.action),
-                    "delta_t": float(plan.signal_action.delta_t),
-                    "cost": float(plan.signal_action.cost),
-                    "infeasible_flag": bool(plan.infeasible_flag),
-                    "predicted_headways": list(plan.predicted_headways),
-                    "objective_breakdown": dict(plan.objective_breakdown),
-                    "debug": plan.debug,
-                    "signal_model": {
-                        "cycle": float(signal_state.cycle),
-                        "green_start_abs": float(signal_state.green_start_abs),
-                        "green_end_abs": float(signal_state.green_end_abs),
-                        "green_segments_abs": segs_base,
-                        "green_segments_abs_adjusted": segs_adj,
-                        "phase_note": getattr(signal_state, "phase_note", None),
-                    },
-                }
+                    for vp in plan.per_vehicle:
+                        hier_per_bus_plan[str(vp.veh_id)] = {
+                            "target_toa": float(vp.target_toa),
+                            "target_speed": float(vp.target_speed),
+                            "target_accel": float(vp.target_accel),
+                            "extra_dwell_cmd": float(vp.extra_dwell_cmd),
+                            "exec_speed_cmd": float(vp.exec_speed_cmd),
+                            "exec_mode": str(vp.exec_mode),
+                            "intersection_id": "FLEET",
+                            "toa_in_green_adjusted": None,
+                            "solver_diag": plan.debug,
+                        }
+                        hier_extra_dwell_by_bus[str(vp.veh_id)] = float(vp.extra_dwell_cmd)
+                        hier_exec_mode_stats[str(vp.exec_mode)] += 1
+                        recommendations[str(vp.veh_id)] = (float(vp.exec_speed_cmd), "KEEP", 0.0)
 
-                for vp in plan.per_vehicle:
-                    # Check whether target_toa falls into the (approx.) adjusted green segment set.
-                    toa_in_green = None
-                    try:
-                        toa_in_green = bool(
-                            any(float(a) - 1e-6 <= float(vp.target_toa) <= float(b) + 1e-6 for a, b in segs_adj)
+            else:
+                # Local mode: build per-intersection snapshots (one intersection => one global signal action).
+                bus_data: Dict[str, Dict[str, object]] = {}
+                buses_by_tl: Dict[str, List[str]] = defaultdict(list)
+
+                for i, bus_id in enumerate(ordered_buses):
+                    tls_meta = next_tls_for_bus.get(bus_id)
+                    if not tls_meta:
+                        recommendations[bus_id] = (float(args.max_speed), "KEEP", 0.0)
+                        continue
+
+                    tl_id, tl_index, tl_dist = tls_meta
+                    if i >= len(tl_info_list) or not tl_info_list[i]:
+                        record_quality(
+                            "hier_no_tl_info",
+                            message=f"{bus_id}: has nextTLS={tl_id} but tl_info missing",
+                            data={"bus_id": bus_id, "next_tls": tls_meta},
+                            severity="warn",
                         )
-                    except Exception:
-                        toa_in_green = None
+                        recommendations[bus_id] = (float(args.max_speed), "KEEP", 0.0)
+                        continue
 
-                    hier_per_bus_plan[str(vp.veh_id)] = {
-                        "target_toa": float(vp.target_toa),
-                        "target_speed": float(vp.target_speed),
-                        "target_accel": float(vp.target_accel),
-                        "extra_dwell_cmd": float(vp.extra_dwell_cmd),
-                        "exec_speed_cmd": float(vp.exec_speed_cmd),
-                        "exec_mode": str(vp.exec_mode),
-                        "intersection_id": str(tl_id),
-                        "toa_in_green_adjusted": toa_in_green,
-                        "solver_diag": (
-                            (plan.debug or {}).get("per_vehicle", {}).get(str(vp.veh_id)) if isinstance(plan.debug, dict) else None
+                    cycle_s, green_ratio, phase_s, *optional_conf = tl_info_list[i][0]
+                    confidence = float(optional_conf[0]) if optional_conf else 1.0
+
+                    cycle_s = float(cycle_s) if is_finite_number(cycle_s) and float(cycle_s) > 0 else 72.0
+                    green_ratio = float(green_ratio) if is_finite_number(green_ratio) else 0.5
+                    green_ratio = float(max(0.0, min(1.0, green_ratio)))
+                    phase_s = float(phase_s) if is_finite_number(phase_s) else 0.0
+                    phase_s = float(max(0.0, min(float(cycle_s), phase_s)))
+
+                    green_time = float(cycle_s) * float(green_ratio)
+                    if green_time <= 1e-3:
+                        # fallback: ensure a non-zero window for controller stability
+                        record_quality(
+                            "hier_green_time_too_small",
+                            message=f"{bus_id}: green_time too small (ratio={green_ratio}), using 0.5 fallback",
+                            data={"bus_id": bus_id, "cycle_s": cycle_s, "green_ratio": green_ratio, "phase_s": phase_s},
+                            severity="warn",
+                        )
+                        green_ratio = 0.5
+                        green_time = float(cycle_s) * float(green_ratio)
+
+                    green_start_abs = float(sim_time) - float(phase_s)
+                    green_end_abs = float(green_start_abs) + float(green_time)
+
+                    at_stop = bus_id in stop_wait_until
+                    dwell_elapsed = 0.0
+                    if at_stop:
+                        dwell_elapsed = float(sim_time) - float(stop_wait_started_at.get(bus_id, sim_time))
+                        dwell_elapsed = max(0.0, dwell_elapsed)
+
+                    accel_val = None
+                    try:
+                        if hasattr(traci.vehicle, "getAcceleration"):
+                            accel_val = float(traci.vehicle.getAcceleration(bus_id))
+                    except traci.exceptions.TraCIException:
+                        accel_val = None
+
+                    front_gap = None
+                    front_rel_speed = None
+                    try:
+                        leader = traci.vehicle.getLeader(bus_id, 200.0)
+                        if leader:
+                            leader_id = str(leader[0])
+                            front_gap = float(leader[1])
+                            try:
+                                leader_speed = float(traci.vehicle.getSpeed(leader_id))
+                                self_speed = float(traci.vehicle.getSpeed(bus_id))
+                                front_rel_speed = leader_speed - self_speed
+                            except traci.exceptions.TraCIException:
+                                front_rel_speed = None
+                    except traci.exceptions.TraCIException:
+                        pass
+
+                    bus_data[bus_id] = {
+                        "tl_id": str(tl_id),
+                        "tl_index": int(tl_index),
+                        "tl_dist": float(tl_dist),
+                        "signal": HierSignalState(
+                            cycle=float(cycle_s),
+                            green_start_abs=float(green_start_abs),
+                            green_end_abs=float(green_end_abs),
+                            phase_note=None,
+                            confidence=confidence,
+                        ),
+                        "vehicle": HierVehicleState(
+                            veh_id=str(bus_id),
+                            order_index=0,  # filled per intersection group
+                            dist_to_stopline=float(tl_dist),
+                            speed=float(speed_list[i]) if i < len(speed_list) else 0.1,
+                            accel=accel_val,
+                            at_stop=bool(at_stop),
+                            dwell_elapsed=float(dwell_elapsed),
+                            front_gap=front_gap,
+                            front_rel_speed=front_rel_speed,
+                            pending_stop_duration=(
+                                max(0.0, float(stop_wait_until.get(bus_id, sim_time)) - float(sim_time)) if at_stop else 0.0
+                            ),
                         ),
                     }
-                    hier_extra_dwell_by_bus[str(vp.veh_id)] = float(vp.extra_dwell_cmd)
-                    hier_exec_mode_stats[str(vp.exec_mode)] += 1
-                    recommendations[str(vp.veh_id)] = (
-                        float(vp.target_speed),
-                        str(plan.signal_action.action),
-                        float(plan.signal_action.delta_t),
-                    )
+                    buses_by_tl[str(tl_id)].append(bus_id)
+
+                # Run one controller instance per intersection; each intersection yields one signal action.
+                for tl_id, bus_ids in buses_by_tl.items():
+                    if not bus_ids:
+                        continue
+
+                    # Check tl_index consistency (assume same approach in this scenario).
+                    idx_set = {int(bus_data[b]["tl_index"]) for b in bus_ids if b in bus_data}
+                    if len(idx_set) != 1:
+                        record_quality(
+                            "hier_tl_index_inconsistent",
+                            message=f"TLS {tl_id}: multiple tl_index observed: {sorted(idx_set)}; disable TL control for this TLS",
+                            data={"tl_id": tl_id, "bus_ids": bus_ids, "tl_indices": sorted(idx_set)},
+                            severity="warn",
+                        )
+
+                    # Use the closest bus as the reference for signal timing model
+                    chosen_bus = min(bus_ids, key=lambda b: float(bus_data[b]["tl_dist"]) if b in bus_data else 1e9)
+                    # Build a more accurate green-window model when possible (support non-contiguous green segments).
+                    signal_state: HierSignalState = bus_data[chosen_bus]["signal"]
+                    try:
+                        if hasattr(extractor, "get_green_segments_abs"):
+                            seg = extractor.get_green_segments_abs(str(tl_id), int(bus_data[chosen_bus]["tl_index"]), float(sim_time))
+                        else:
+                            seg = None
+                        if seg is not None:
+                            cycle_s, segments_abs = seg
+                            # Pick the next/current green segment as the representative single window.
+                            candidates = []
+                            for a, b in segments_abs:
+                                candidates.append((float(a), float(b)))
+                                candidates.append((float(a) + float(cycle_s), float(b) + float(cycle_s)))
+                            candidates = [x for x in candidates if float(x[1]) > float(sim_time) - 1e-6]
+                            if candidates:
+                                candidates.sort(key=lambda x: float(x[0]))
+                                rep_start, rep_end = candidates[0]
+                            else:
+                                rep_start = float(signal_state.green_start_abs)
+                                rep_end = float(signal_state.green_end_abs)
+
+                            signal_state = HierSignalState(
+                                cycle=float(cycle_s),
+                                green_start_abs=float(rep_start),
+                                green_end_abs=float(rep_end),
+                                green_segments_abs=[(float(a), float(b)) for a, b in segments_abs],
+                                phase_note=f"segments={len(segments_abs)}",
+                            )
+                    except Exception:
+                        # Fallback to the simplified single-window model.
+                        signal_state = bus_data[chosen_bus]["signal"]
+
+                    # Build vehicles list sorted tail->head (farther -> tail)
+                    items = [(float(bus_data[b]["tl_dist"]), b) for b in bus_ids if b in bus_data]
+                    items.sort(key=lambda x: x[0], reverse=True)
+                    vehicles_local: List[HierVehicleState] = []
+                    for local_idx, (_dist, b) in enumerate(items):
+                        base_v: HierVehicleState = bus_data[b]["vehicle"]
+                        vehicles_local.append(
+                            HierVehicleState(
+                                veh_id=str(base_v.veh_id),
+                                order_index=int(local_idx),
+                                dist_to_stopline=float(base_v.dist_to_stopline),
+                                speed=float(base_v.speed),
+                                accel=base_v.accel,
+                                at_stop=bool(base_v.at_stop),
+                                dwell_elapsed=float(base_v.dwell_elapsed),
+                                front_gap=base_v.front_gap,
+                                front_rel_speed=base_v.front_rel_speed,
+                                global_distance=float(bus_distances.get(b, 0.0)),
+                                pending_stop_duration=float(base_v.pending_stop_duration),
+                            )
+                        )
+
+                    try:
+                        hier_snapshot = HierSnapshot(
+                            t_now=float(sim_time),
+                            intersection_id=str(tl_id),
+                            vehicles=vehicles_local,
+                            signal=signal_state,
+                            config=hierarchical_config,
+                            # Prefer true headways when available; fallback to projected proxy.
+                            global_spacetime_gaps=global_headways_map,
+                        )
+                        plan = hierarchical_controller.step(hier_snapshot)
+                        hier_solver_stats["plans_total"] += 1
+                        if bool(getattr(plan, "infeasible_flag", False)):
+                            hier_solver_stats["plans_infeasible"] += 1
+                        try:
+                            action_name = str(getattr(getattr(plan, "signal_action", None), "action", "UNKNOWN"))
+                            hier_solver_stats[f"signal_action_{action_name}"] += 1
+                            if float(getattr(getattr(plan, "signal_action", None), "delta_t", 0.0) or 0.0) > 0:
+                                hier_solver_stats["signal_adjust_used"] += 1
+                        except Exception:
+                            pass
+                    except Exception as e:
+                        record_quality(
+                            "hier_controller_failed",
+                            message=f"TLS {tl_id}: hierarchical controller failed: {e}",
+                            data={"tl_id": tl_id, "bus_ids": bus_ids},
+                            severity="warn",
+                        )
+                        continue
+
+                    # For observability: build a coarse "adjusted green segments" view under the chosen action.
+                    segs_base = list(getattr(signal_state, "green_segments_abs", None) or [])
+                    if not segs_base:
+                        segs_base = [(float(signal_state.green_start_abs), float(signal_state.green_end_abs))]
+                    chosen_action = str(plan.signal_action.action)
+                    chosen_dt = float(plan.signal_action.delta_t)
+                    segs_adj: List[Tuple[float, float]] = []
+                    try:
+                        for a, b in segs_base:
+                            a0 = float(a)
+                            b0 = float(b)
+                            if chosen_action == "GREEN_EXTEND":
+                                # Only extend the currently active green segment (approximate current-phase extension).
+                                if a0 <= float(sim_time) < b0:
+                                    segs_adj.append((a0, b0 + float(chosen_dt)))
+                                else:
+                                    segs_adj.append((a0, b0))
+                            elif chosen_action == "GREEN_CALLBACK":
+                                # Shorten current red phase -> advance future segments earlier (approximate).
+                                if a0 > float(sim_time) + 1e-9:
+                                    segs_adj.append((a0 - float(chosen_dt), b0 - float(chosen_dt)))
+                                else:
+                                    segs_adj.append((a0, b0))
+                            else:
+                                segs_adj.append((a0, b0))
+                    except Exception:
+                        segs_adj = []
+
+                    hier_signal_plan_by_tl[str(tl_id)] = {
+                        "action": str(plan.signal_action.action),
+                        "delta_t": float(plan.signal_action.delta_t),
+                        "cost": float(plan.signal_action.cost),
+                        "infeasible_flag": bool(plan.infeasible_flag),
+                        "predicted_headways": list(plan.predicted_headways),
+                        "objective_breakdown": dict(plan.objective_breakdown),
+                        "debug": plan.debug,
+                        "signal_model": {
+                            "cycle": float(signal_state.cycle),
+                            "green_start_abs": float(signal_state.green_start_abs),
+                            "green_end_abs": float(signal_state.green_end_abs),
+                            "green_segments_abs": segs_base,
+                            "green_segments_abs_adjusted": segs_adj,
+                            "phase_note": getattr(signal_state, "phase_note", None),
+                        },
+                    }
+
+                    for vp in plan.per_vehicle:
+                        # Check whether target_toa falls into the (approx.) adjusted green segment set.
+                        toa_in_green = None
+                        try:
+                            toa_in_green = bool(
+                                any(float(a) - 1e-6 <= float(vp.target_toa) <= float(b) + 1e-6 for a, b in segs_adj)
+                            )
+                        except Exception:
+                            toa_in_green = None
+
+                        hier_per_bus_plan[str(vp.veh_id)] = {
+                            "target_toa": float(vp.target_toa),
+                            "target_speed": float(vp.target_speed),
+                            "target_accel": float(vp.target_accel),
+                            "extra_dwell_cmd": float(vp.extra_dwell_cmd),
+                            "exec_speed_cmd": float(vp.exec_speed_cmd),
+                            "exec_mode": str(vp.exec_mode),
+                            "intersection_id": str(tl_id),
+                            "toa_in_green_adjusted": toa_in_green,
+                            "solver_diag": (
+                                (plan.debug or {}).get("per_vehicle", {}).get(str(vp.veh_id)) if isinstance(plan.debug, dict) else None
+                            ),
+                        }
+                        hier_extra_dwell_by_bus[str(vp.veh_id)] = float(vp.extra_dwell_cmd)
+                        hier_exec_mode_stats[str(vp.exec_mode)] += 1
+                        recommendations[str(vp.veh_id)] = (
+                            float(vp.exec_speed_cmd),
+                            str(plan.signal_action.action),
+                            float(plan.signal_action.delta_t),
+                        )
 
             # Ensure every bus has a recommendation (fallback: keep speed within limit)
             for bus_id in ordered_buses:
@@ -1883,7 +1998,11 @@ def main():
                 "algo": "hierarchical",
                 "ordered_buses_tail_to_head": ordered_buses,
                 "route_length": float(route_length),
-                "global_spacetime_gaps": global_headways_map if global_headways_map else None,
+                # For debugging: expose both the true and projected headway maps.
+                "spacetime_headways_true": dict(global_headways_map_true) if global_headways_map_true else None,
+                "spacetime_headways_projected": dict(global_headways_map_ctrl) if global_headways_map_ctrl else None,
+                # Backward-compatible alias: treat global_spacetime_gaps as the true spacetime headways.
+                "global_spacetime_gaps": dict(global_headways_map_true) if global_headways_map_true else None,
                 "hier_signal_plan_by_tl": hier_signal_plan_by_tl,
                 "buses": snapshot_buses,
             }
