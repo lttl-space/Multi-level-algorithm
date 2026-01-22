@@ -1,0 +1,176 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<routes xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/routes_file.xsd">
+
+    
+    <vType id="car" vClass="passenger" length="4.5" width="1.8" maxSpeed="15.3" minGap="1.5" accel="3.0" decel="4.5" emergencyDecel="9.0" sigma="0.2" tau="1.0" color="0,0,1" guiShape="passenger" speedFactor="1.0" speedDev="0.1" laneChangeModel="SL2015" lcStrategic="100.0" lcCooperative="1.0" lcKeepRight="0.0" lcSpeedGain="5.0" lcAssertive="2.0" lcPushy="1.0" />
+
+    <vType id="bus" vClass="bus" length="10.0" width="2.5" maxSpeed="15.0" minGap="2.5" accel="2.0" decel="3.5" sigma="0.0" tau="0.8" color="1,0,0" guiShape="bus" speedFactor="1.0" speedDev="0.0" laneChangeModel="SL2015" lcStrategic="5.0" lcCooperative="0.8" lcKeepRight="0.0" lcSpeedGain="2.0" lcAssertive="1.2" personCapacity="30" />
+
+    
+    <route id="W_straight_all" edges="-E1 E0 -E4 -E5" />
+    <route id="W_left_J0" edges="-E1 E0 E9" />
+    <route id="W_right_J0" edges="-E1 E0 -E8" />
+    <route id="W_straight_J0_left_J1" edges="-E1 E0 -E4 -E6" />
+    <route id="W_straight_J0_right_J1" edges="-E1 E0 -E4 -E7" />
+    <route id="W_straight_J01_left_J5" edges="-E1 E0 -E4 -E6" />
+    <route id="W_straight_J01_right_J5" edges="-E1 E0 -E4 -E7" />
+
+    
+    <route id="E_straight_all" edges="E5 E4 -E0 E1" />
+    <route id="E_left_J5" edges="E5 E4 -E8" />
+    <route id="E_right_J5" edges="E5 E4 E9" />
+    <route id="E_straight_J5_left_J1" edges="E5 E4 -E0 E3" />
+    <route id="E_straight_J5_right_J1" edges="E5 E4 -E0 E2" />
+    <route id="E_straight_J51_left_J0" edges="E5 E4 -E0 E3" />
+    <route id="E_straight_J51_right_J0" edges="E5 E4 -E0 E2" />
+
+    
+    <route id="N_J0_south" edges="-E2 E0 -E8" />
+    <route id="N_J0_east" edges="-E2 E0 -E4" />
+    <route id="N_J0_west" edges="-E2 E1" />
+    <route id="S_J0_north" edges="-E3 E0 E9" />
+    <route id="S_J0_east" edges="-E3 E0 -E4" />
+    <route id="S_J0_west" edges="-E3 E1" />
+
+    
+    <route id="N_J1_south" edges="-E9 -E4 -E7" />
+    <route id="N_J1_east" edges="-E9 -E4 -E5" />
+    <route id="N_J1_west" edges="-E9 -E0 E1" />
+    <route id="S_J1_north" edges="E8 -E4 -E6" />
+    <route id="S_J1_east" edges="E8 -E4 -E5" />
+    <route id="S_J1_west" edges="E8 -E0 E1" />
+
+    
+    <route id="N_J5_south" edges="E6 E4 -E8" />
+    <route id="N_J5_east" edges="E6 -E5" />
+    <route id="N_J5_west" edges="E6 E4 -E0 E1" />
+    <route id="S_J5_north" edges="E7 E4 E9" />
+    <route id="S_J5_east" edges="E7 -E5" />
+    <route id="S_J5_west" edges="E7 E4 -E0 E1" />
+
+    
+    <route id="bus_W_to_E" edges="-E1 E0 -E4 -E5" />
+    <route id="bus_E_to_W" edges="E5 E4 -E0 E1" />
+
+    
+
+    
+    
+
+    
+    
+    <flow id="flow_W_straight_p1" type="car" route="W_straight_all" begin="0" end="1200" vehsPerHour="147.42" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_left_J0_p1" type="car" route="W_left_J0" begin="0" end="1200" vehsPerHour="73.71" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_right_J0_p1" type="car" route="W_right_J0" begin="0" end="1200" vehsPerHour="49.14" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_J1_left_p1" type="car" route="W_straight_J0_left_J1" begin="0" end="1200" vehsPerHour="73.71" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_J1_right_p1" type="car" route="W_straight_J0_right_J1" begin="0" end="1200" vehsPerHour="49.14" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_J5_left_p1" type="car" route="W_straight_J01_left_J5" begin="0" end="1200" vehsPerHour="73.71" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_J5_right_p1" type="car" route="W_straight_J01_right_J5" begin="0" end="1200" vehsPerHour="49.14" departLane="free" departPos="base" departSpeed="max" />
+
+    
+    <flow id="flow_E_straight_p1" type="car" route="E_straight_all" begin="0" end="1200" vehsPerHour="114.66" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_left_J5_p1" type="car" route="E_left_J5" begin="0" end="1200" vehsPerHour="57.33" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_right_J5_p1" type="car" route="E_right_J5" begin="0" end="1200" vehsPerHour="38.22" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_J1_left_p1" type="car" route="E_straight_J5_left_J1" begin="0" end="1200" vehsPerHour="57.33" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_J1_right_p1" type="car" route="E_straight_J5_right_J1" begin="0" end="1200" vehsPerHour="38.22" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_J0_left_p1" type="car" route="E_straight_J51_left_J0" begin="0" end="1200" vehsPerHour="57.33" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_J0_right_p1" type="car" route="E_straight_J51_right_J0" begin="0" end="1200" vehsPerHour="38.22" departLane="free" departPos="base" departSpeed="max" />
+
+    
+    <flow id="flow_N_J0_south_p1" type="car" route="N_J0_south" begin="0" end="1200" vehsPerHour="131.04" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J0_north_p1" type="car" route="S_J0_north" begin="0" end="1200" vehsPerHour="163.8" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_N_J0_east_p1" type="car" route="N_J0_east" begin="0" end="1200" vehsPerHour="98.28" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J0_east_p1" type="car" route="S_J0_east" begin="0" end="1200" vehsPerHour="109.2" departLane="free" departPos="base" departSpeed="max" />
+
+    
+    <flow id="flow_N_J1_south_p1" type="car" route="N_J1_south" begin="0" end="1200" vehsPerHour="109.2" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J1_north_p1" type="car" route="S_J1_north" begin="0" end="1200" vehsPerHour="122.85" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_N_J1_east_p1" type="car" route="N_J1_east" begin="0" end="1200" vehsPerHour="78.62" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J1_west_p1" type="car" route="S_J1_west" begin="0" end="1200" vehsPerHour="89.54" departLane="free" departPos="base" departSpeed="max" />
+
+    
+    <flow id="flow_N_J5_south_p1" type="car" route="N_J5_south" begin="0" end="1200" vehsPerHour="98.28" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J5_north_p1" type="car" route="S_J5_north" begin="0" end="1200" vehsPerHour="115.75" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_N_J5_east_p1" type="car" route="N_J5_east" begin="0" end="1200" vehsPerHour="70.43" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J5_west_p1" type="car" route="S_J5_west" begin="0" end="1200" vehsPerHour="81.9" departLane="free" departPos="base" departSpeed="max" />
+
+    
+    <flow id="flow_bus_WE" type="bus" route="bus_W_to_E" begin="0" end="3600" period="300" departLane="free" departSpeed="0" />
+
+
+    
+    
+    <flow id="flow_W_straight_p2" type="car" route="W_straight_all" begin="1200" end="2400" vehsPerHour="189.0" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_left_J0_p2" type="car" route="W_left_J0" begin="1200" end="2400" vehsPerHour="94.5" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_right_J0_p2" type="car" route="W_right_J0" begin="1200" end="2400" vehsPerHour="63.0" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_J1_left_p2" type="car" route="W_straight_J0_left_J1" begin="1200" end="2400" vehsPerHour="94.5" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_J1_right_p2" type="car" route="W_straight_J0_right_J1" begin="1200" end="2400" vehsPerHour="63.0" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_J5_left_p2" type="car" route="W_straight_J01_left_J5" begin="1200" end="2400" vehsPerHour="94.5" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_J5_right_p2" type="car" route="W_straight_J01_right_J5" begin="1200" end="2400" vehsPerHour="63.0" departLane="free" departPos="base" departSpeed="max" />
+
+    
+    <flow id="flow_E_straight_p2" type="car" route="E_straight_all" begin="1200" end="2400" vehsPerHour="147.0" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_left_J5_p2" type="car" route="E_left_J5" begin="1200" end="2400" vehsPerHour="73.5" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_right_J5_p2" type="car" route="E_right_J5" begin="1200" end="2400" vehsPerHour="49.0" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_J1_left_p2" type="car" route="E_straight_J5_left_J1" begin="1200" end="2400" vehsPerHour="73.5" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_J1_right_p2" type="car" route="E_straight_J5_right_J1" begin="1200" end="2400" vehsPerHour="49.0" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_J0_left_p2" type="car" route="E_straight_J51_left_J0" begin="1200" end="2400" vehsPerHour="73.5" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_J0_right_p2" type="car" route="E_straight_J51_right_J0" begin="1200" end="2400" vehsPerHour="49.0" departLane="free" departPos="base" departSpeed="max" />
+
+    
+    <flow id="flow_N_J0_south_p2" type="car" route="N_J0_south" begin="1200" end="2400" vehsPerHour="168.0" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J0_north_p2" type="car" route="S_J0_north" begin="1200" end="2400" vehsPerHour="210.0" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_N_J0_east_p2" type="car" route="N_J0_east" begin="1200" end="2400" vehsPerHour="126.0" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J0_east_p2" type="car" route="S_J0_east" begin="1200" end="2400" vehsPerHour="140.0" departLane="free" departPos="base" departSpeed="max" />
+
+    
+    <flow id="flow_N_J1_south_p2" type="car" route="N_J1_south" begin="1200" end="2400" vehsPerHour="140.0" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J1_north_p2" type="car" route="S_J1_north" begin="1200" end="2400" vehsPerHour="157.5" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_N_J1_east_p2" type="car" route="N_J1_east" begin="1200" end="2400" vehsPerHour="100.8" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J1_west_p2" type="car" route="S_J1_west" begin="1200" end="2400" vehsPerHour="114.8" departLane="free" departPos="base" departSpeed="max" />
+
+    
+    <flow id="flow_N_J5_south_p2" type="car" route="N_J5_south" begin="1200" end="2400" vehsPerHour="126.0" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J5_north_p2" type="car" route="S_J5_north" begin="1200" end="2400" vehsPerHour="148.4" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_N_J5_east_p2" type="car" route="N_J5_east" begin="1200" end="2400" vehsPerHour="90.3" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J5_west_p2" type="car" route="S_J5_west" begin="1200" end="2400" vehsPerHour="105.0" departLane="free" departPos="base" departSpeed="max" />
+
+
+    
+    
+    <flow id="flow_W_straight_p3" type="car" route="W_straight_all" begin="2400" end="3600" vehsPerHour="147.42" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_left_J0_p3" type="car" route="W_left_J0" begin="2400" end="3600" vehsPerHour="73.71" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_right_J0_p3" type="car" route="W_right_J0" begin="2400" end="3600" vehsPerHour="49.14" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_J1_left_p3" type="car" route="W_straight_J0_left_J1" begin="2400" end="3600" vehsPerHour="73.71" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_J1_right_p3" type="car" route="W_straight_J0_right_J1" begin="2400" end="3600" vehsPerHour="49.14" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_J5_left_p3" type="car" route="W_straight_J01_left_J5" begin="2400" end="3600" vehsPerHour="73.71" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_W_J5_right_p3" type="car" route="W_straight_J01_right_J5" begin="2400" end="3600" vehsPerHour="49.14" departLane="free" departPos="base" departSpeed="max" />
+
+    
+    <flow id="flow_E_straight_p3" type="car" route="E_straight_all" begin="2400" end="3600" vehsPerHour="114.66" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_left_J5_p3" type="car" route="E_left_J5" begin="2400" end="3600" vehsPerHour="57.33" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_right_J5_p3" type="car" route="E_right_J5" begin="2400" end="3600" vehsPerHour="38.22" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_J1_left_p3" type="car" route="E_straight_J5_left_J1" begin="2400" end="3600" vehsPerHour="57.33" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_J1_right_p3" type="car" route="E_straight_J5_right_J1" begin="2400" end="3600" vehsPerHour="38.22" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_J0_left_p3" type="car" route="E_straight_J51_left_J0" begin="2400" end="3600" vehsPerHour="57.33" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_E_J0_right_p3" type="car" route="E_straight_J51_right_J0" begin="2400" end="3600" vehsPerHour="38.22" departLane="free" departPos="base" departSpeed="max" />
+
+    
+    <flow id="flow_N_J0_south_p3" type="car" route="N_J0_south" begin="2400" end="3600" vehsPerHour="131.04" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J0_north_p3" type="car" route="S_J0_north" begin="2400" end="3600" vehsPerHour="163.8" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_N_J0_east_p3" type="car" route="N_J0_east" begin="2400" end="3600" vehsPerHour="98.28" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J0_east_p3" type="car" route="S_J0_east" begin="2400" end="3600" vehsPerHour="109.2" departLane="free" departPos="base" departSpeed="max" />
+
+    
+    <flow id="flow_N_J1_south_p3" type="car" route="N_J1_south" begin="2400" end="3600" vehsPerHour="109.2" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J1_north_p3" type="car" route="S_J1_north" begin="2400" end="3600" vehsPerHour="122.85" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_N_J1_east_p3" type="car" route="N_J1_east" begin="2400" end="3600" vehsPerHour="78.62" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J1_west_p3" type="car" route="S_J1_west" begin="2400" end="3600" vehsPerHour="89.54" departLane="free" departPos="base" departSpeed="max" />
+
+    
+    <flow id="flow_N_J5_south_p3" type="car" route="N_J5_south" begin="2400" end="3600" vehsPerHour="98.28" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J5_north_p3" type="car" route="S_J5_north" begin="2400" end="3600" vehsPerHour="115.75" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_N_J5_east_p3" type="car" route="N_J5_east" begin="2400" end="3600" vehsPerHour="70.43" departLane="free" departPos="base" departSpeed="max" />
+    <flow id="flow_S_J5_west_p3" type="car" route="S_J5_west" begin="2400" end="3600" vehsPerHour="81.9" departLane="free" departPos="base" departSpeed="max" />
+
+</routes>

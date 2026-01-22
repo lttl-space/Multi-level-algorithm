@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<types>
+    <!-- 小车类型 -->
+    <vehicleType id="car" length="4.5" minGap="2.5" maxSpeed="13.89" color="1,0,0"/>
+
+    <!-- 公交车类型 -->
+    <vehicleType id="bus" length="12.0" minGap="5.0" maxSpeed="13.89" color="0,1,0"/>
+</types>
