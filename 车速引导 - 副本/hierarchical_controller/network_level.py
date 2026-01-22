@@ -106,7 +106,7 @@ def l2_decide(snapshot: Snapshot, candidates: List[VehicleCandidates], ctx: L2Co
     cand_by_idx = {int(vc.order_index): vc for vc in candidates}
 
     # Objective weights (string stability and headway balance)
-    w_align = 1.0
+    w_align = 1.5
     w_balance = 2.0
     w_signal = 0.2
     w_dwell = 0.02
@@ -118,7 +118,7 @@ def l2_decide(snapshot: Snapshot, candidates: List[VehicleCandidates], ctx: L2Co
     if n == 1:
         w_exec *= 0.2
         w_jerk *= 0.2
-    hard_penalty = 200.0  # soft-constraint penalty weight
+    hard_penalty = 80.0  # soft-constraint penalty weight
 
     best: Optional[Tuple[float, Plan]] = None
     best_notes: List[str] = []
@@ -249,7 +249,22 @@ def l2_decide(snapshot: Snapshot, candidates: List[VehicleCandidates], ctx: L2Co
                     
                     if h_base is not None:
                         # Corrected: Relative delay (rear delay - front delay)
-                        headways_control.append(max(0.0, float(h_base) + float(delays[i]) - float(delays[i+1])))
+                        # Modified per user request: K * (delay_rear/(nom_rear+0.1) - delay_front/(nom_front+0.1))
+                        # Current best guess for K: 150 (roughly average travel time)
+                        # We will adjust K manually for testing.
+                        
+                        nominal_front = max(0.1, float(Ts[i+1]) - float(delays[i+1]) - float(t_now))
+                        nominal_rear = max(0.1, float(Ts[i]) - float(delays[i]) - float(t_now))
+                        
+                        k_coef = 200
+                        
+                        ratio_rear = float(delays[i]) / (nominal_rear + 0.1)
+                        ratio_front = float(delays[i+1]) / (nominal_front + 0.1)
+                        
+                        # Linear difference logic: K * (ratio_rear - ratio_front)
+                        adjustment = max(-50.0, min(50.0, k_coef * (ratio_rear - ratio_front)))
+                        
+                        headways_control.append(max(0.0, float(h_base) + adjustment))
                     else:
                         # Fallback for control: use local safety gap
                         headways_control.append(h_safety)

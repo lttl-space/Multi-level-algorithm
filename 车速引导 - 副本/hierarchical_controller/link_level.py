@@ -362,15 +362,17 @@ def l1_decide(vehicle: VehicleState, reach: Reachability, ctx: L1Context) -> Veh
                 )
             )
 
-        # Rank: low cost first, wide window first, then close to ideal arrival.
+        # Rank: prioritize time coverage (chronological order) over cost.
+        # This ensures L2 receives a diverse set of arrival times (cycles), 
+        # rather than just the ones with minimal signal adjustment.
         candidates.sort(
             key=lambda c: (
-                float(c.cost),
+                float(c.window.start),  # Chronological order (earliest first)
+                float(c.cost),          # Secondary: min adjustment
                 -float(c.window.width),
-                abs(float(c.window.mid) - float(ideal_toa)),
             )
         )
-        by_action[action] = candidates[: int(cfg.top_m)]
+        by_action[action] = candidates
 
     return VehicleCandidates(
         veh_id=str(vehicle.veh_id),
