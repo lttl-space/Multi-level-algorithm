@@ -40,18 +40,18 @@
     <!-- ============== 社会车辆扰动 (begin=0) ============== -->
     <!-- 注意：run_algorithm_test.py 会对社会车进行“动态重定向/随机游走”，避免到达终点后立刻消失。
          因此这里减少注入强度，避免社会车无限累积导致拥堵。 -->
-    <!-- 车流强度：相较初版至少提升 2 倍（period 减半） -->
+    <!-- 车流强度：相较初版至少
     <flow id="periodic_flow_1" type="background_car" route="circle_route"
           begin="0" end="900" period="90" departLane="best" departPos="random_free" departSpeed="random"/>
     <flow id="incident_flow_1" type="incident_car" route="circle_route"
           begin="0" end="900" period="120" departLane="best" departPos="random_free" departSpeed="random"/>
     <flow id="incident_flow_2" type="incident_car" route="bg_route_E26"
           begin="0" end="900" period="150" departLane="best" departPos="random_free" departSpeed="random"/>
-
+提升 2 倍（period 减半） -->
     <!-- ============== 公交车：E00 出发，同一位置间隔 90 秒 ============== -->
     <vehicle id="bus_1" type="bus" route="bus_circle_route" depart="0" departLane="best" departPos="0" departSpeed="max" color="1,0,0"/>
 
-    <vehicle id="bus_2" type="bus" route="bus_circle_route" depart="100" departLane="best" departPos="0" departSpeed="max" color="0,1,0"/>
+    <vehicle id="bus_2" type="bus" route="bus_circle_route" depart="60" departLane="best" departPos="0" departSpeed="max" color="0,1,0"/>
 
-    <vehicle id="bus_3" type="bus" route="bus_circle_route" depart="200" departLane="best" departPos="0" departSpeed="max" color="0,0,1"/>
+    <vehicle id="bus_3" type="bus" route="bus_circle_route" depart="120" departLane="best" departPos="0" departSpeed="max" color="0,0,1"/>
 </routes>
