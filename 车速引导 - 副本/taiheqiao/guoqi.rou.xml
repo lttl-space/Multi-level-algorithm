@@ -51,7 +51,7 @@
     <!-- ============== 公交车：E00 出发，同一位置间隔 90 秒 ============== -->
     <vehicle id="bus_1" type="bus" route="bus_circle_route" depart="0" departLane="best" departPos="0" departSpeed="max" color="1,0,0"/>
 
-    <vehicle id="bus_2" type="bus" route="bus_circle_route" depart="60" departLane="best" departPos="0" departSpeed="max" color="0,1,0"/>
+    <vehicle id="bus_2" type="bus" route="bus_circle_route" depart="100" departLane="best" departPos="0" departSpeed="max" color="0,1,0"/>
 
-    <vehicle id="bus_3" type="bus" route="bus_circle_route" depart="120" departLane="best" departPos="0" departSpeed="max" color="0,0,1"/>
+    <vehicle id="bus_3" type="bus" route="bus_circle_route" depart="200" departLane="best" departPos="0" departSpeed="max" color="0,0,1"/>
 </routes>

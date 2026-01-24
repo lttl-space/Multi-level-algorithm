@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 
-<!-- generated on 2026-01-23 10:06:57 by Eclipse SUMO netedit Version 1.19.0
+<!-- generated on 2026-01-24 23:20:40 by Eclipse SUMO netedit Version 1.19.0
 <configuration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/neteditConfiguration.xsd">
 
     <input>
-        <sumo-net-file value="D:\PycharmProjects\2026.01\车速引导 - 最终\车速引导 - 副本\taiheqiao\guoqi.net.xml"/>
+        <sumo-net-file value="D:\PycharmProjects\2026.01\车速引导 - 最终\车速引导 - 副本\taiheqiao\guoqi.net - 副本.xml"/>
     </input>
 
     <output>
-        <output-file value="D:\PycharmProjects\2026.01\车速引导 - 最终\车速引导 - 副本\taiheqiao\guoqi.net.xml"/>
+        <output-file value="D:\PycharmProjects\2026.01\车速引导 - 最终\车速引导 - 副本\taiheqiao\guoqi.net - 副本.xml"/>
     </output>
 
     <processing>
@@ -1398,7 +1398,7 @@
         <phase duration="3"  state="yyGrrr"/>
     </tlLogic>
     <tlLogic id="J21" type="static" programID="0" offset="0">
-        <phase duration="111130" state="GG"/>
+        <phase duration="31110" state="GG"/>
         <phase duration="3"  state="yy"/>
         <phase duration="30" state="rr"/>
     </tlLogic>
@@ -1408,7 +1408,7 @@
         <phase duration="30" state="rr"/>
     </tlLogic>
     <tlLogic id="J4" type="static" programID="0" offset="0">
-        <phase duration="111130" state="GGgrrrGGgrrr"/>
+        <phase duration="31110" state="GGgrrrGGgrrr"/>
         <phase duration="3"  state="yyyrrryyyrrr"/>
         <phase duration="30" state="rrrGGgrrrGGg"/>
         <phase duration="3"  state="rrryyyrrryyy"/>

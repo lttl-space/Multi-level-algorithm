@@ -100,6 +100,9 @@ class ControllerConfig:
     max_extra_dwell: float  # max additional dwell allowed (s)
     safety_gap_min: float  # minimum physical gap (m) for following safety clamp
     route_length: float = 3000.0  # Total loop length for ring headway calculation
+    # Desired cruising speed (m/s). Used by fleet-global controller as a speed anchor.
+    # Default: 15 km/h.
+    v_cruise: float = 15.0 / 3.6
 
 
 @dataclass

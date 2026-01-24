@@ -961,6 +961,8 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
         v_pref.append(float(max(float(cfg.v_min), min(float(cfg.v_max), float(v0)))))
 
     v_avg = sum(v_pref) / max(1, len(v_pref))
+    v_cruise_raw = float(getattr(cfg, "v_cruise", 15.0 / 3.6))
+    v_cruise = float(max(float(cfg.v_min), min(float(cfg.v_max), float(v_cruise_raw))))
     v_range = max(0.1, float(cfg.v_max) - float(cfg.v_min))
     # Gains convert headway error (s) into a speed correction (m/s).
     # Heuristic: prioritize catching up to the front (k_front) slightly more than waiting for the rear (k_rear),
@@ -977,7 +979,9 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
     for i in range(n):
         e_front = float(errors[i]) if i < len(errors) else 0.0
         e_rear = float(errors[i - 1]) if i - 1 >= 0 else 0.0
-        v_des = float(v_avg) + float(k_front) * float(e_front) - float(k_rear) * float(e_rear)
+        # Speed anchor: when headways are stable (errors ~ 0), converge to v_cruise instead of
+        # locking at the current speed (which may be near v_min after stop-holdback).
+        v_des = float(v_cruise) + float(k_front) * float(e_front) - float(k_rear) * float(e_rear)
 
         # Light smoothing to reduce jitter (by vehicle id).
         if prev_plan is not None:
@@ -1050,6 +1054,7 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
             "balance": float(balance),
             "v_nom": float(v_nom),
             "v_avg": float(v_avg),
+            "v_cruise": float(v_cruise),
             "k_front": float(k_front),
             "k_rear": float(k_rear),
         },
@@ -1061,5 +1066,6 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
             "headways_meas": [float(h) for h in headways_meas],
             "headways_source": list(headways_src),
             "speeds_des": [float(v) for v in v_best],
+            "v_cruise": float(v_cruise),
         },
     )

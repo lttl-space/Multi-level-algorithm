@@ -499,10 +499,19 @@ def main():
     parser.add_argument("--libsumo", action="store_true", default=False, help="Use libsumo backend (faster, no-gui).")
     parser.add_argument("--traci", action="store_true", default=False, help="Use standard TraCI backend (network socket).")
     parser.add_argument("--step-length", type=float, default=0.1, help="SUMO simulation step length (s).")
-    parser.add_argument("--expected-headway", type=float, default=90.0, help="Expected headway (s).")
+    parser.add_argument("--expected-headway", type=float, default=60.0, help="Expected headway (s).")
     parser.add_argument("--min-speed", type=float, default=2.78, help="Min guided speed (m/s). Default: 2.78 m/s = 10 km/h.")
     parser.add_argument("--max-speed", type=float, default=5.56, help="Max guided speed (m/s). Default: 5.56 m/s = 20 km/h.")
+    parser.add_argument(
+        "--cruise-speed",
+        type=float,
+        default=15.0 / 3.6,
+        help="Desired cruise speed for --control-mode global (m/s). Default: 4.17 m/s = 15 km/h.",
+    )
     parser.add_argument("--control-time", type=int, default=10, help="Signal control horizon (s) for the algorithm.")
+    parser.add_argument("--stop-duration-bus1", type=float, default=10.0, help="Planned stop dwell time for bus_1 (s).")
+    parser.add_argument("--stop-duration-bus2", type=float, default=10.0, help="Planned stop dwell time for bus_2 (s).")
+    parser.add_argument("--stop-duration-bus3", type=float, default=10.0, help="Planned stop dwell time for bus_3 (s).")
     parser.add_argument(
         "--control-mode",
         type=str,
@@ -526,7 +535,7 @@ def main():
     parser.add_argument("--top-m", type=int, default=3, help="Top-M candidates per vehicle per action (L1).")
     parser.add_argument("--sample-per-window", type=int, default=5, help="Samples per feasible window (L2 search).")
     parser.add_argument("--switch-penalty", type=float, default=0.5, help="Switching penalty weight (stability).")
-    parser.add_argument("--max-extra-dwell", type=float, default=20.0, help="Max additional dwell allowed at stops (s).")
+    parser.add_argument("--max-extra-dwell", type=float, default=10.0, help="Max additional dwell allowed at stops (s).")
     parser.add_argument("--safety-gap-min", type=float, default=7.0, help="Min physical gap for safety clamp (m).")
     parser.add_argument("--target-loops", type=int, default=5, help="Stop when bus_3 completes N loops.")
     parser.add_argument("--max-sim-time", type=float, default=20000.0, help="Safety cap for simulation time (s).")
@@ -665,13 +674,16 @@ def main():
             sid: {"lane": s.lane_id, "centerPos": s.center_pos, "startPos": s.start_pos, "endPos": s.end_pos}
             for sid, s in bus_stops.items()
         },
-        stop_duration=20.0,
+        # NetworkExtractor currently accepts a single stop_duration scalar (used for road_info stop allocation).
+        # Use bus_2 as a reasonable "typical" dwell for planning features that require it.
+        stop_duration=float(args.stop_duration_bus2),
     )
     delta_t_max = float(args.delta_t_max) if args.delta_t_max is not None else float(args.control_time)
     hierarchical_controller = HierarchicalController()
     hierarchical_config = HierControllerConfig(
         v_min=float(args.min_speed),
         v_max=float(args.max_speed),
+        v_cruise=float(args.cruise_speed),
         a_min=float(args.a_min),
         a_max=float(args.a_max),
         jerk_max=float(args.jerk_max),
@@ -763,7 +775,12 @@ def main():
     hier_exec_mode_stats: Dict[str, int] = defaultdict(int)
 
     # Repeated bus-stop service (once per loop)
-    stop_duration_s: float = 20.0
+    stop_duration_by_bus: Dict[str, float] = {
+        "bus_1": float(args.stop_duration_bus1),
+        "bus_2": float(args.stop_duration_bus2),
+        "bus_3": float(args.stop_duration_bus3),
+    }
+    stop_duration_s: float = float(args.stop_duration_bus2)  # fallback/legacy default
     served_stops_in_loop: Dict[str, set[str]] = {bus_id: set() for bus_id in target_bus_ids}
     stop_wait_until: Dict[str, float] = {}
     stop_waiting_at: Dict[str, str] = {}
@@ -1019,8 +1036,9 @@ def main():
                     if inside and (stop_id not in served_stops_in_loop[bus_id]) and (bus_id not in stop_wait_until):
                         served_stops_in_loop[bus_id].add(stop_id)
 
-                        collector.record_planned_stop(bus_id, float(stop_duration_s))
-                        stop_wait_until[bus_id] = sim_time + float(stop_duration_s)
+                        this_stop_duration = float(stop_duration_by_bus.get(str(bus_id), float(stop_duration_s)))
+                        collector.record_planned_stop(bus_id, this_stop_duration)
+                        stop_wait_until[bus_id] = sim_time + this_stop_duration
                         stop_waiting_at[bus_id] = stop_id
                         stop_wait_started_at[bus_id] = sim_time
 
