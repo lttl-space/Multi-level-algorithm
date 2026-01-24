@@ -32,6 +32,17 @@ class VehicleState:
     front_rel_speed: Optional[float]
     pending_stop_duration: float = 0.0
     global_distance: float = 0.0
+    # Optional: upcoming traffic light (TLS) information for green-window-aware planning.
+    # These fields are primarily used by the fleet-global (plan_fleet_global) heuristic.
+    next_tl_id: Optional[str] = None
+    next_tl_index: Optional[int] = None
+    next_tl_dist: Optional[float] = None  # meters to next stopline
+    next_tl_conn_state: Optional[str] = None  # one char from SUMO state string, e.g. 'r','g','G'
+    next_tl_remaining: Optional[float] = None  # seconds to next switch from now
+    next_tl_green_segments_abs: Optional[List[Tuple[float, float]]] = None  # absolute-time green segments
+    # Optional: multiple upcoming TLS entries (ordered by distance). Each entry is a dict with keys:
+    # tl_id, tl_index, tl_dist, conn_state, remaining, green_segments_abs.
+    upcoming_tls: Optional[List[Dict[str, object]]] = None
 
 
 @dataclass

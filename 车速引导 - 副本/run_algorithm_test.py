@@ -499,7 +499,7 @@ def main():
     parser.add_argument("--libsumo", action="store_true", default=False, help="Use libsumo backend (faster, no-gui).")
     parser.add_argument("--traci", action="store_true", default=False, help="Use standard TraCI backend (network socket).")
     parser.add_argument("--step-length", type=float, default=0.1, help="SUMO simulation step length (s).")
-    parser.add_argument("--expected-headway", type=float, default=120.0, help="Expected headway (s).")
+    parser.add_argument("--expected-headway", type=float, default=60.0, help="Expected headway (s).")
     parser.add_argument("--min-speed", type=float, default=2.78, help="Min guided speed (m/s). Default: 2.78 m/s = 10 km/h.")
     parser.add_argument("--max-speed", type=float, default=5.56, help="Max guided speed (m/s). Default: 5.56 m/s = 20 km/h.")
     parser.add_argument(
@@ -532,6 +532,12 @@ def main():
         help="Max signal micro-adjust delta_t (s). Default: --control-time.",
     )
     parser.add_argument("--horizon-cycles", type=int, default=3, help="How many future signal cycles to consider.")
+    parser.add_argument(
+        "--tls-lookahead",
+        type=int,
+        default=3,
+        help="How many upcoming intersections (TLS) to consider for green-window speed planning in global mode.",
+    )
     parser.add_argument("--top-m", type=int, default=3, help="Top-M candidates per vehicle per action (L1).")
     parser.add_argument("--sample-per-window", type=int, default=5, help="Samples per feasible window (L2 search).")
     parser.add_argument("--switch-penalty", type=float, default=0.5, help="Switching penalty weight (stability).")
@@ -740,6 +746,7 @@ def main():
     tls_approach_state: Dict[str, Dict[str, object]] = {}
     tls_approach_distance_m: float = 50.0  # 统计“路口前等待”时的检测范围（越大越容易把拥堵计入）
     next_tls_for_bus: Dict[str, Optional[Tuple[str, int, float]]] = {}
+    next_tls_list_for_bus: Dict[str, List[Tuple[str, int, float, str]]] = {}
     social_rerouted_on_last_edge: Dict[str, bool] = {}
 
     # Traffic light control (apply algorithm's light strategies)
@@ -844,8 +851,9 @@ def main():
 
         t = float(t_now)
         segs: List[Tuple[float, float]] = []
-        # Walk at least one full cycle ahead; use actual remaining time for the current phase.
-        for k in range(max(1, int(len(phases) * 2))):
+        # Walk multiple cycles ahead (prediction horizon); use actual remaining time for the current phase.
+        cycles = max(1, int(getattr(args, "horizon_cycles", 3) or 3))
+        for k in range(max(1, int(len(phases) * cycles))):
             idx = (cur_idx + k) % len(phases)
             dur = float(remaining) if k == 0 else float(getattr(phases[idx], "duration", 0.0))
             dur = max(0.0, float(dur))
@@ -1259,8 +1267,19 @@ def main():
                     tl_id, tl_index, tl_dist, tl_state = tls_data[0]
                     current_tls = (str(tl_id), float(tl_dist), str(tl_state))
                     next_tls_for_bus[bus_id] = (str(tl_id), int(tl_index), float(tl_dist))
+                    lookahead = max(0, int(getattr(args, "tls_lookahead", 0) or 0))
+                    tls_list: List[Tuple[str, int, float, str]] = []
+                    if lookahead > 0:
+                        for item in tls_data[:lookahead]:
+                            try:
+                                _id, _idx, _dist, _state = item
+                                tls_list.append((str(_id), int(_idx), float(_dist), str(_state)))
+                            except Exception:
+                                continue
+                    next_tls_list_for_bus[bus_id] = tls_list
                 else:
                     next_tls_for_bus[bus_id] = None
+                    next_tls_list_for_bus[bus_id] = []
 
                 prev_tls = last_tls_seen.get(bus_id)
                 if prev_tls is not None:
@@ -1603,6 +1622,48 @@ def main():
                     except traci.exceptions.TraCIException:
                         pass
 
+                    # Upcoming TLS perception (for fleet-global green-window-aware planning).
+                    next_tl_id = None
+                    next_tl_index = None
+                    next_tl_dist = None
+                    next_tl_conn_state = None
+                    next_tl_remaining = None
+                    next_tl_green_segments_abs = None
+                    upcoming_tls: List[Dict[str, object]] = []
+                    tls_list = next_tls_list_for_bus.get(bus_id) or []
+                    for tl_id, tl_index, tl_dist, _tl_state in tls_list:
+                        try:
+                            conn_state, remaining, green_segs = _predict_green_segments_from_now(
+                                str(tl_id), int(tl_index), float(sim_time)
+                            )
+                            upcoming_tls.append(
+                                {
+                                    "tl_id": str(tl_id),
+                                    "tl_index": int(tl_index),
+                                    "tl_dist": float(tl_dist),
+                                    "conn_state": str(conn_state) if conn_state is not None else None,
+                                    "remaining": float(remaining),
+                                    "green_segments_abs": list(green_segs) if green_segs else [],
+                                }
+                            )
+                        except Exception:
+                            continue
+
+                    if upcoming_tls:
+                        try:
+                            first = upcoming_tls[0]
+                            next_tl_id = str(first.get("tl_id")) if first.get("tl_id") is not None else None
+                            next_tl_index = int(first.get("tl_index")) if first.get("tl_index") is not None else None
+                            next_tl_dist = float(first.get("tl_dist")) if first.get("tl_dist") is not None else None
+                            next_tl_conn_state = (
+                                str(first.get("conn_state")) if first.get("conn_state") is not None else None
+                            )
+                            next_tl_remaining = float(first.get("remaining") or 0.0)
+                            segs = first.get("green_segments_abs") or []
+                            next_tl_green_segments_abs = list(segs) if isinstance(segs, list) and segs else None
+                        except Exception:
+                            pass
+
                     vehicles_global.append(
                         HierVehicleState(
                             veh_id=str(bus_id),
@@ -1616,6 +1677,13 @@ def main():
                             front_rel_speed=front_rel_speed,
                             global_distance=float(bus_distances.get(bus_id, 0.0)),
                             pending_stop_duration=0.0,
+                            next_tl_id=next_tl_id,
+                            next_tl_index=next_tl_index,
+                            next_tl_dist=next_tl_dist,
+                            next_tl_conn_state=next_tl_conn_state,
+                            next_tl_remaining=next_tl_remaining,
+                            next_tl_green_segments_abs=next_tl_green_segments_abs,
+                            upcoming_tls=upcoming_tls if upcoming_tls else None,
                         )
                     )
 
@@ -1688,6 +1756,16 @@ def main():
                     # Global-mode enhancement: request per-intersection phase micro-adjustment (EXTEND/CALLBACK)
                     # to help "late" buses (headway too large) avoid red stops and recover headway.
                     if tl_control_enabled:
+                        l2_signal_requests: Dict[str, Dict[str, object]] = {}
+                        try:
+                            if isinstance(getattr(plan, "debug", None), dict):
+                                raw = plan.debug.get("per_vehicle_signal_request")  # type: ignore[union-attr]
+                                if isinstance(raw, dict):
+                                    # {bus_id: {tl_id, action, delta_t, ...}}
+                                    l2_signal_requests = {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+                        except Exception:
+                            l2_signal_requests = {}
+
                         buses_by_tl_global: Dict[str, List[Tuple[str, int, float]]] = defaultdict(list)
                         for bus_id in ordered_buses:
                             tls_meta = next_tls_for_bus.get(bus_id)
@@ -1715,17 +1793,45 @@ def main():
                                 continue
                             tl_index = int(next(iter(idx_set)))
 
-                            scored: List[Tuple[float, float, str]] = []
+                            scored: List[Tuple[float, float, float, float, str]] = []
                             for b, _idx, dist in items:
                                 h_val = global_headways_map_true.get(str(b))
                                 err = float(h_val) - float(args.expected_headway) if h_val is not None else 0.0
-                                scored.append((float(err), float(dist), str(b)))
-                            # Prefer the bus that is most behind (largest headway error); tie-break by closer distance.
-                            scored.sort(key=lambda x: (-float(x[0]), float(x[1])))
+                                # Prefer buses that have an explicit L2 request first (green-window infeasible by speed),
+                                # then the most behind bus, tie-break by closer distance.
+                                req = l2_signal_requests.get(str(b), {})
+                                has_req = bool(
+                                    isinstance(req, dict)
+                                    and str(req.get("tl_id", "")) == str(tl_id)
+                                    and str(req.get("action", "")) in ("GREEN_EXTEND", "GREEN_CALLBACK")
+                                    and float(req.get("delta_t", 0.0) or 0.0) > 0.0
+                                )
+                                req_score = 0.0
+                                try:
+                                    req_score = float(req.get("priority_score", 0.0) or 0.0) if has_req else 0.0
+                                except Exception:
+                                    req_score = 0.0
+                                scored.append((1.0 if has_req else 0.0, float(req_score), float(err), float(dist), str(b)))
+                            scored.sort(key=lambda x: (-float(x[0]), -float(x[1]), -float(x[2]), float(x[3])))
 
                             chosen = None
                             chosen_diag: Optional[Dict[str, object]] = None
-                            for err, dist, b in scored:
+                            for has_req, req_score, err, dist, b in scored:
+                                # Use L2-computed request when available (green-window constraints).
+                                req = l2_signal_requests.get(str(b), {})
+                                if (
+                                    float(has_req) > 0.0
+                                    and isinstance(req, dict)
+                                    and str(req.get("tl_id", "")) == str(tl_id)
+                                ):
+                                    action = str(req.get("action", "KEEP"))
+                                    dt = float(req.get("delta_t", 0.0) or 0.0)
+                                    if str(action) in ("GREEN_EXTEND", "GREEN_CALLBACK") and float(dt) > 0.0:
+                                        chosen = (str(b), str(action), float(dt), float(err), float(dist))
+                                        chosen_diag = {"source": "l2", "request": dict(req)}
+                                        break
+
+                                # Fallback: reactive request based on ETA and current TLS schedule.
                                 rec_speed = float(recommendations.get(str(b), (args.max_speed, "KEEP", 0.0))[0])
                                 action, dt, diag = _decide_tls_micro_adjust_for_bus(
                                     bus_id=str(b),
@@ -1739,7 +1845,7 @@ def main():
                                 )
                                 if str(action) in ("GREEN_EXTEND", "GREEN_CALLBACK") and float(dt) > 0.0:
                                     chosen = (str(b), str(action), float(dt), float(err), float(dist))
-                                    chosen_diag = dict(diag)
+                                    chosen_diag = {"source": "fallback", **dict(diag)}
                                     break
 
                             if chosen is None:

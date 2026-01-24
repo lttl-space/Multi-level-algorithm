@@ -18,7 +18,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .link_level import ACTIONS
+from .link_level import ACTIONS, reachable_time_bounds
 from .models import (
     ControllerConfig,
     L1Candidate,
@@ -971,28 +971,507 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
     k_front = float(k_gain)
     k_rear = float(0.6 * k_gain)
 
-    # Bidirectional adjacent-only speed guidance:
-    # - If your front headway is too large, speed up (catch up).
-    # - If your rear headway is too large, slow down (wait for rear).
+    def _is_green_char(ch: str) -> bool:
+        return str(ch) in ("g", "G")
+
+    def _green_speed_intervals(
+        *,
+        t_now: float,
+        dist_m: float,
+        green_segments_abs: List[Tuple[float, float]],
+        v0: float,
+        v_min: float,
+        v_max: float,
+        a_min: float,
+        a_max: float,
+        guard_end_s: float,
+    ) -> List[Tuple[float, float, float, float]]:
+        """Return feasible speed intervals [v_low,v_high] to arrive within some green segment."""
+        if dist_m <= 1e-3 or v_max <= v_min + 1e-9:
+            return []
+
+        # Reachability bounds (relative travel times) under accel limits.
+        try:
+            t_min_rel, t_max_rel = reachable_time_bounds(
+                dist=float(dist_m),
+                v0=float(v0),
+                v_min=float(v_min),
+                v_max=float(v_max),
+                a_min=float(a_min),
+                a_max=float(a_max),
+            )
+        except Exception:
+            t_min_rel, t_max_rel = 0.0, float("inf")
+        t_min_abs = float(t_now) + float(max(0.0, float(t_min_rel)))
+        t_max_abs = float(t_now) + float(max(float(t_min_rel), float(t_max_rel)))
+
+        out: List[Tuple[float, float, float, float]] = []
+        for a_raw, b_raw in green_segments_abs:
+            a = float(a_raw)
+            b = float(b_raw) - float(guard_end_s)
+            if b <= t_now + 1e-6:
+                continue
+
+            # Feasible arrival time intersection:
+            # - within green window [a, b]
+            # - within reachability window [t_min_abs, t_max_abs]
+            win_start = max(float(a), float(t_min_abs))
+            win_end = min(float(b), float(t_max_abs))
+            if win_end <= win_start + 1e-6:
+                continue
+
+            tau_min = float(win_start) - float(t_now)
+            tau_max = float(win_end) - float(t_now)
+            v_low = float(dist_m) / max(float(tau_max), _EPS)
+            v_high = float(dist_m) / max(float(tau_min), _EPS)
+            lo = max(float(v_min), float(v_low))
+            hi = min(float(v_max), float(v_high))
+            if lo <= hi + 1e-9:
+                out.append((float(lo), float(hi), float(win_start), float(win_end)))
+        return out
+
+    def _merge_speed_ranges(ranges: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+        if not ranges:
+            return []
+        ranges_sorted = sorted([(float(a), float(b)) for a, b in ranges], key=lambda x: float(x[0]))
+        merged: List[Tuple[float, float]] = []
+        for lo, hi in ranges_sorted:
+            lo = float(lo)
+            hi = float(hi)
+            if hi < lo:
+                lo, hi = hi, lo
+            if not merged:
+                merged.append((float(lo), float(hi)))
+                continue
+            a, b = merged[-1]
+            if float(lo) <= float(b) + 1e-9:
+                merged[-1] = (float(a), float(max(float(b), float(hi))))
+            else:
+                merged.append((float(lo), float(hi)))
+        return merged
+
+    def _intersect_speed_sets(
+        a: List[Tuple[float, float]], b: List[Tuple[float, float]]
+    ) -> List[Tuple[float, float]]:
+        if not a or not b:
+            return []
+        a = _merge_speed_ranges(a)
+        b = _merge_speed_ranges(b)
+        out: List[Tuple[float, float]] = []
+        i = 0
+        j = 0
+        while i < len(a) and j < len(b):
+            lo = max(float(a[i][0]), float(b[j][0]))
+            hi = min(float(a[i][1]), float(b[j][1]))
+            if float(lo) <= float(hi) + 1e-9:
+                out.append((float(lo), float(hi)))
+            if float(a[i][1]) < float(b[j][1]) - 1e-9:
+                i += 1
+            else:
+                j += 1
+        return out
+
+    def _project_speed(
+        v: float, intervals: List[Tuple[float, float]], *, no_increase: bool
+    ) -> Optional[float]:
+        if not intervals:
+            return None
+        v = float(v)
+        best_v = None
+        best_cost = 1e18
+        for lo, hi in _merge_speed_ranges(intervals):
+            cand = float(max(float(lo), min(float(hi), float(v))))
+            if no_increase and float(cand) > float(v) + 1e-9:
+                cand = float(min(float(hi), float(v)))
+                if float(cand) < float(lo) - 1e-9:
+                    continue
+            cost = abs(float(cand) - float(v))
+            if float(cost) < float(best_cost):
+                best_cost = float(cost)
+                best_v = float(cand)
+        return float(best_v) if best_v is not None else None
+
+    # Headway errors (seconds) between adjacent buses.
     errors = [float(h) - float(cfg.H_target) for h in headways_meas]
-    v_best: List[float] = []
-    for i in range(n):
+
+    # Fleet-global enhancements:
+    # - "MPC-lite" ordering: plan from head -> tail so rear buses can reference the planned front speed.
+    # - Feedforward/damping: use front_rel_speed (if available) to react early to leader decel/accel.
+    # - Green-window constraints: adjust speed to avoid arriving during red (eco-driving) when possible.
+    early_threshold_s = -2.0  # do not "help" clearly early vehicles
+    leader_range_m = 100.0  # treat immediate leader within this distance as a virtual leader
+    leader_speed_buffer = 0.5  # m/s buffer above leader speed for dynamic impedance
+    guard_end_s = 0.5  # seconds margin to avoid arriving at phase boundary
+    guard_req_s = 1.0  # seconds margin for EXTEND/CALLBACK request
+    k_d = float(0.35)  # feedforward gain on front_rel_speed (dimensionless)
+    err_deadband_s = 1.5  # seconds; small errors treated as zero (helps "stable -> return to cruise")
+
+    prev_by_id: Dict[str, float] = {}
+    prev_accel_by_id: Dict[str, float] = {}
+    if prev_plan is not None:
+        try:
+            prev_by_id = {}
+            prev_accel_by_id = {}
+            for vp in prev_plan.per_vehicle:
+                prev_by_id[str(vp.veh_id)] = float(getattr(vp, "target_speed", 0.0))
+                prev_accel_by_id[str(vp.veh_id)] = float(getattr(vp, "target_accel", 0.0))
+        except Exception:
+            prev_by_id = {}
+            prev_accel_by_id = {}
+
+    per_vehicle_signal: Dict[str, object] = {}
+    per_vehicle_signal_request: Dict[str, object] = {}
+
+    v_best: List[float] = [float(v_cruise) for _ in range(n)]
+    for i in reversed(range(n)):
+        veh = vehicles[i]
+        veh_id = str(veh.veh_id)
+        v_self = max(0.0, float(veh.speed))
+
         e_front = float(errors[i]) if i < len(errors) else 0.0
         e_rear = float(errors[i - 1]) if i - 1 >= 0 else 0.0
-        # Speed anchor: when headways are stable (errors ~ 0), converge to v_cruise instead of
-        # locking at the current speed (which may be near v_min after stop-holdback).
-        v_des = float(v_cruise) + float(k_front) * float(e_front) - float(k_rear) * float(e_rear)
+        is_early = bool(i < len(errors) and float(e_front) < float(early_threshold_s))
+        balanced = bool(abs(float(e_front)) <= float(err_deadband_s) and abs(float(e_rear)) <= float(err_deadband_s))
+
+        # Reference speed (feedforward): head bus uses v_cruise; others follow planned front bus speed.
+        v_anchor = float(v_cruise) if i >= n - 1 else float(v_best[i + 1])
+        # When headways are already balanced, release the string-following constraint and restore cruise.
+        if balanced:
+            v_anchor = float(v_cruise)
+
+        # Dynamic impedance / virtual leader: if a (possibly social) leader is close, cap speed near its speed.
+        v_leader: Optional[float] = None
+        if veh.front_rel_speed is not None:
+            v_leader = max(0.0, float(v_self) + float(veh.front_rel_speed))
+
+        v_cap = float(cfg.v_max)
+        if veh.front_gap is not None and v_leader is not None and float(veh.front_gap) <= float(leader_range_m):
+            v_cap = min(float(v_cap), max(float(cfg.v_min), float(v_leader) + float(leader_speed_buffer)))
+            v_anchor = min(float(v_anchor), float(v_cap))
+
+        ff = float(k_d) * float(veh.front_rel_speed) if veh.front_rel_speed is not None else 0.0
+
+        # Jerk/accel-aware speed change limit (helps mitigate L2 target_toa vs L0 jerk clamp mismatch).
+        a_prev = prev_accel_by_id.get(str(veh_id))
+        if a_prev is None:
+            a_prev = float(veh.accel) if veh.accel is not None else 0.0
+        jerk_window = float(cfg.jerk_max) * dt
+        a_lo = max(float(cfg.a_min), float(a_prev) - float(jerk_window))
+        a_hi = min(float(cfg.a_max), float(a_prev) + float(jerk_window))
+        v_rate_lo = max(0.0, float(v_self) + float(a_lo) * dt)
+        v_rate_hi = max(0.0, float(v_self) + float(a_hi) * dt)
+        # Default bounds (when jerk-limited bounds don't intersect controller bounds).
+        v_min_cmd = float(cfg.v_min)
+        v_max_cmd = float(v_cap)
+        if float(v_rate_hi) >= float(v_rate_lo) - 1e-9:
+            lo = max(float(cfg.v_min), float(v_rate_lo))
+            hi = min(float(v_cap), float(v_rate_hi))
+            if float(hi) >= float(lo) + 1e-6:
+                v_min_cmd = float(lo)
+                v_max_cmd = float(hi)
+
+        e_front_eff = 0.0 if abs(float(e_front)) <= float(err_deadband_s) else float(e_front)
+        e_rear_eff = 0.0 if abs(float(e_rear)) <= float(err_deadband_s) else float(e_rear)
+        v_des = float(v_anchor) + float(k_front) * float(e_front_eff) - float(k_rear) * float(e_rear_eff) + float(ff)
 
         # Light smoothing to reduce jitter (by vehicle id).
-        if prev_plan is not None:
-            try:
-                prev_by_id = {str(vp.veh_id): float(vp.target_speed) for vp in prev_plan.per_vehicle}
-                if str(vehicles[i].veh_id) in prev_by_id:
-                    v_des = 0.7 * float(v_des) + 0.3 * float(prev_by_id[str(vehicles[i].veh_id)])
-            except Exception:
-                pass
+        if veh_id in prev_by_id:
+            v_des = 0.7 * float(v_des) + 0.3 * float(prev_by_id[veh_id])
 
-        v_best.append(float(max(float(cfg.v_min), min(float(cfg.v_max), float(v_des)))))
+        v_des = float(max(float(cfg.v_min), min(float(v_cap), float(v_des))))
+        v_des = float(max(float(v_min_cmd), min(float(v_max_cmd), float(v_des))))
+
+        # Green-window constraint (if available). We only use it to *slow down* for red in the "early" case
+        # (avoid speeding up to catch green when headway is already too small).
+        sig_dbg: Dict[str, object] = {
+            "v_anchor": float(v_anchor),
+            "v_cap": float(v_cap),
+            "ff": float(ff),
+            "a_prev": float(a_prev),
+            "v_rate_lo": float(v_rate_lo),
+            "v_rate_hi": float(v_rate_hi),
+            "v_min_cmd": float(v_min_cmd),
+            "v_max_cmd": float(v_max_cmd),
+            "e_front_eff": float(e_front_eff),
+            "e_rear_eff": float(e_rear_eff),
+            "balanced": bool(balanced),
+        }
+
+        # Prefer multi-intersection lookahead if provided (ordered by distance), otherwise fall back to
+        # the single next_tl_* fields.
+        upcoming_raw = getattr(veh, "upcoming_tls", None)
+        upcoming: List[Dict[str, object]] = []
+        if isinstance(upcoming_raw, list):
+            for item in upcoming_raw:
+                if isinstance(item, dict):
+                    upcoming.append(item)
+
+        tl_id: Optional[str] = None
+        tl_dist: Optional[float] = None
+        segs: List[Tuple[float, float]] = []
+        conn_state = ""
+        remaining = 0.0
+        if upcoming:
+            first = upcoming[0]
+            try:
+                tl_id = str(first.get("tl_id")) if first.get("tl_id") is not None else None
+            except Exception:
+                tl_id = None
+            try:
+                tl_dist = float(first.get("tl_dist")) if first.get("tl_dist") is not None else None
+            except Exception:
+                tl_dist = None
+            try:
+                conn_state = str(first.get("conn_state") or "")
+            except Exception:
+                conn_state = ""
+            try:
+                remaining = float(first.get("remaining") or 0.0)
+            except Exception:
+                remaining = 0.0
+            raw_segs = first.get("green_segments_abs") or []
+            if isinstance(raw_segs, list):
+                try:
+                    segs = [(float(a), float(b)) for a, b in raw_segs]
+                except Exception:
+                    segs = []
+        else:
+            tl_id = getattr(veh, "next_tl_id", None)
+            tl_dist = getattr(veh, "next_tl_dist", None)
+            segs_raw = getattr(veh, "next_tl_green_segments_abs", None) or []
+            if segs_raw:
+                try:
+                    segs = [(float(a), float(b)) for a, b in segs_raw]
+                except Exception:
+                    segs = []
+            conn_state = str(getattr(veh, "next_tl_conn_state", "") or "")
+            remaining = float(getattr(veh, "next_tl_remaining", 0.0) or 0.0)
+
+        sig_dbg.update({"tl_id": str(tl_id) if tl_id else None, "tl_dist": float(tl_dist) if tl_dist is not None else None})
+        sig_dbg.update({"conn_state": str(conn_state), "remaining_to_switch": float(remaining)})
+
+        if tl_id and tl_dist is not None and segs and not bool(veh.at_stop):
+            dist_tls = max(0.0, float(tl_dist))
+            v_before = float(v_des)
+
+            intervals_first = _green_speed_intervals(
+                t_now=float(t_now),
+                dist_m=float(dist_tls),
+                green_segments_abs=[(float(a), float(b)) for a, b in segs],
+                v0=float(v_self),
+                v_min=float(v_min_cmd),
+                v_max=float(v_max_cmd),
+                a_min=float(cfg.a_min),
+                a_max=float(cfg.a_max),
+                guard_end_s=float(guard_end_s),
+            )
+            sig_dbg["green_intervals"] = [(float(lo), float(hi)) for lo, hi, _a, _b in intervals_first][:3]
+
+            used_multi = False
+            if len(upcoming) >= 2:
+                multi_tls_max = 3
+                multi_dbg: List[Dict[str, object]] = []
+                cur_set: Optional[List[Tuple[float, float]]] = None
+                best_set: Optional[List[Tuple[float, float]]] = None
+                best_k = 0
+
+                for j, info in enumerate(upcoming[:multi_tls_max]):
+                    try:
+                        dist_j = float(info.get("tl_dist")) if info.get("tl_dist") is not None else None
+                    except Exception:
+                        dist_j = None
+
+                    raw_segs_j = info.get("green_segments_abs") or []
+                    segs_j: List[Tuple[float, float]] = []
+                    if isinstance(raw_segs_j, list):
+                        try:
+                            segs_j = [(float(a), float(b)) for a, b in raw_segs_j]
+                        except Exception:
+                            segs_j = []
+
+                    if dist_j is None or not segs_j or float(dist_j) <= 1e-3:
+                        break
+
+                    intervals_j = _green_speed_intervals(
+                        t_now=float(t_now),
+                        dist_m=float(dist_j),
+                        green_segments_abs=[(float(a), float(b)) for a, b in segs_j],
+                        v0=float(v_self),
+                        v_min=float(v_min_cmd),
+                        v_max=float(v_max_cmd),
+                        a_min=float(cfg.a_min),
+                        a_max=float(cfg.a_max),
+                        guard_end_s=float(guard_end_s),
+                    )
+                    ranges_j = [(float(lo), float(hi)) for lo, hi, _a, _b in intervals_j]
+
+                    try:
+                        tl_id_j = str(info.get("tl_id")) if info.get("tl_id") is not None else None
+                    except Exception:
+                        tl_id_j = None
+                    multi_dbg.append(
+                        {
+                            "tl_id": str(tl_id_j) if tl_id_j else None,
+                            "tl_dist": float(dist_j),
+                            "ranges": [(float(lo), float(hi)) for lo, hi in ranges_j][:3],
+                        }
+                    )
+
+                    if not ranges_j:
+                        break
+                    cur_set = ranges_j if cur_set is None else _intersect_speed_sets(cur_set, ranges_j)
+                    if cur_set:
+                        best_set = list(cur_set)
+                        best_k = int(j + 1)
+                    else:
+                        break
+
+                if best_set is not None and int(best_k) >= 2:
+                    v_proj = _project_speed(float(v_before), best_set, no_increase=bool(is_early))
+                    if v_proj is not None:
+                        v_des = float(v_proj)
+                        used_multi = True
+                        sig_dbg["green_multi"] = {
+                            "k": int(best_k),
+                            "intervals": [(float(lo), float(hi)) for lo, hi in best_set][:3],
+                            "v_before": float(v_before),
+                            "v_after": float(v_des),
+                            "per_tls": list(multi_dbg),
+                        }
+
+            if not used_multi:
+                chosen = None
+                best_cost = 1e18
+                for lo, hi, a, b in intervals_first:
+                    v_cand = float(max(float(lo), min(float(hi), float(v_before))))
+                    if is_early and float(v_cand) > float(v_before) + 1e-9:
+                        continue
+                    cost = abs(float(v_cand) - float(v_before))
+                    if cost < best_cost:
+                        best_cost = float(cost)
+                        chosen = (float(lo), float(hi), float(a), float(b), float(v_cand))
+
+                if chosen is not None:
+                    lo, hi, a, b, v_cand = chosen
+                    v_des = float(v_cand)
+                    sig_dbg.update(
+                        {
+                            "green_choice": {
+                                "v_low": float(lo),
+                                "v_high": float(hi),
+                                "seg_start": float(a),
+                                "seg_end": float(b),
+                            },
+                            "v_before": float(v_before),
+                            "v_after": float(v_des),
+                        }
+                    )
+
+            arrive_in_green = False
+            for lo, hi, a, b in intervals_first:
+                if float(lo) - 1e-9 <= float(v_des) <= float(hi) + 1e-9:
+                    arrive_in_green = True
+                    if "green_choice" not in sig_dbg:
+                        sig_dbg["green_choice"] = {
+                            "v_low": float(lo),
+                            "v_high": float(hi),
+                            "seg_start": float(a),
+                            "seg_end": float(b),
+                        }
+                        sig_dbg["v_before"] = float(v_before)
+                        sig_dbg["v_after"] = float(v_des)
+                    break
+            sig_dbg["arrive_in_green"] = bool(arrive_in_green)
+
+            if not arrive_in_green:
+                if not _is_green_char(conn_state):
+                    next_start = None
+                    next_end = None
+                    for a, b in segs:
+                        if float(a) > float(t_now) + 1e-6:
+                            next_start = float(a)
+                            next_end = float(b)
+                            break
+                    if next_start is not None:
+                        v_eco = float(dist_tls) / max(float(next_start) - float(t_now), _EPS)
+                        if float(v_eco) < float(v_des):
+                            v_des = float(max(float(v_min_cmd), min(float(v_des), float(v_eco))))
+                        sig_dbg.update(
+                            {
+                                "eco_speed": float(v_eco),
+                                "next_green_start": float(next_start),
+                                "next_green_end": float(next_end) if next_end is not None else None,
+                            }
+                        )
+
+            if (not arrive_in_green) and (not is_early) and float(cfg.delta_t_max) > 1e-6:
+                try:
+                    t_min_rel, t_max_rel = reachable_time_bounds(
+                        dist=float(dist_tls),
+                        v0=float(v_self),
+                        v_min=float(v_min_cmd),
+                        v_max=float(v_max_cmd),
+                        a_min=float(cfg.a_min),
+                        a_max=float(cfg.a_max),
+                    )
+                except Exception:
+                    t_min_rel, t_max_rel = 0.0, 0.0
+                t_min_eta = float(t_now) + float(max(0.0, float(t_min_rel)))
+                t_max_eta = float(t_now) + float(max(float(t_min_rel), float(t_max_rel)))
+                sig_dbg.update({"t_min_eta": float(t_min_eta), "t_max_eta": float(t_max_eta)})
+
+                req: Optional[Dict[str, object]] = None
+                base_priority = float(max(0.0, float(e_front))) ** 2
+
+                if _is_green_char(conn_state):
+                    green_end = None
+                    for a, b in segs:
+                        if float(a) <= float(t_now) + 1e-6 <= float(b) + 1e-6:
+                            green_end = float(b)
+                            break
+                    if green_end is None:
+                        green_end = float(t_now) + max(0.0, float(remaining))
+                    dt_need = float(t_min_eta) - float(green_end) + float(guard_req_s)
+                    if float(dt_need) > 0.1:
+                        dt_req = float(min(float(dt_need), float(cfg.delta_t_max)))
+                        req = {
+                            "tl_id": str(tl_id),
+                            "action": "GREEN_EXTEND",
+                            "delta_t": float(dt_req),
+                            "t_min_eta": float(t_min_eta),
+                            "green_end": float(green_end),
+                            "reason": "unreachable_without_extend",
+                            "priority_score": float(base_priority) / max(float(dt_req), 0.1),
+                        }
+                else:
+                    next_start = None
+                    next_end = None
+                    for a, b in segs:
+                        if float(a) > float(t_now) + 1e-6:
+                            next_start = float(a)
+                            next_end = float(b)
+                            break
+                    if next_start is not None and float(t_max_eta) < float(next_start) - 1e-6:
+                        dt_need = float(next_start) - float(t_max_eta) + float(guard_req_s)
+                        max_cb = max(0.0, float(remaining) - 0.1)
+                        dt_req = float(min(float(cfg.delta_t_max), float(max_cb), float(dt_need)))
+                        if float(dt_req) > 0.1:
+                            req = {
+                                "tl_id": str(tl_id),
+                                "action": "GREEN_CALLBACK",
+                                "delta_t": float(dt_req),
+                                "t_max_eta": float(t_max_eta),
+                                "next_green_start": float(next_start),
+                                "next_green_end": float(next_end) if next_end is not None else None,
+                                "reason": "unreachable_without_callback",
+                                "priority_score": float(base_priority) / max(float(dt_req), 0.1),
+                            }
+
+                if req is not None:
+                    per_vehicle_signal_request[str(veh_id)] = dict(req)
+
+        per_vehicle_signal[str(veh_id)] = sig_dbg
+        v_best[i] = float(max(float(cfg.v_min), min(float(v_cap), float(v_des))))
 
     # For reporting/debug, the "current" headways are the measured ones we are controlling against.
     h_best = [float(h) for h in headways_meas]
@@ -1026,7 +1505,22 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
     for i, v in enumerate(vehicles):
         dist_h = max(1.0, float(v.dist_to_stopline))
         v_des = max(float(cfg.v_min), min(float(cfg.v_max), float(v_best[i])))
-        t_travel = dist_h / max(float(v_des), _EPS)
+        t_travel_des = dist_h / max(float(v_des), _EPS)
+        t_travel = float(t_travel_des)
+        try:
+            t_min_rel, t_max_rel = reachable_time_bounds(
+                dist=float(dist_h),
+                v0=float(max(0.0, float(v.speed))),
+                v_min=float(cfg.v_min),
+                v_max=float(cfg.v_max),
+                a_min=float(cfg.a_min),
+                a_max=float(cfg.a_max),
+            )
+            if float(t_max_rel) < float(t_min_rel):
+                t_min_rel, t_max_rel = float(t_max_rel), float(t_min_rel)
+            t_travel = float(min(max(float(t_travel_des), float(t_min_rel)), float(t_max_rel)))
+        except Exception:
+            t_travel = float(t_travel_des)
         # Important: target_toa should include extra_dwell so L0 doesn't "compensate" by speeding up after holding.
         target_toa = float(t_now) + float(extra_dwell[i]) + float(t_travel)
 
@@ -1057,6 +1551,7 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
             "v_cruise": float(v_cruise),
             "k_front": float(k_front),
             "k_rear": float(k_rear),
+            "k_d": float(k_d),
         },
         infeasible_flag=False,
         notes=["Fleet-global controller: adjacent headway balance + target tracking."],
@@ -1067,5 +1562,7 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
             "headways_source": list(headways_src),
             "speeds_des": [float(v) for v in v_best],
             "v_cruise": float(v_cruise),
+            "per_vehicle_signal": per_vehicle_signal,
+            "per_vehicle_signal_request": per_vehicle_signal_request,
         },
     )
