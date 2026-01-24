@@ -499,7 +499,7 @@ def main():
     parser.add_argument("--libsumo", action="store_true", default=False, help="Use libsumo backend (faster, no-gui).")
     parser.add_argument("--traci", action="store_true", default=False, help="Use standard TraCI backend (network socket).")
     parser.add_argument("--step-length", type=float, default=0.1, help="SUMO simulation step length (s).")
-    parser.add_argument("--expected-headway", type=float, default=60.0, help="Expected headway (s).")
+    parser.add_argument("--expected-headway", type=float, default=120.0, help="Expected headway (s).")
     parser.add_argument("--min-speed", type=float, default=2.78, help="Min guided speed (m/s). Default: 2.78 m/s = 10 km/h.")
     parser.add_argument("--max-speed", type=float, default=5.56, help="Max guided speed (m/s). Default: 5.56 m/s = 20 km/h.")
     parser.add_argument(
@@ -528,7 +528,7 @@ def main():
     parser.add_argument(
         "--delta-t-max",
         type=float,
-        default=None,
+        default=20,
         help="Max signal micro-adjust delta_t (s). Default: --control-time.",
     )
     parser.add_argument("--horizon-cycles", type=int, default=3, help="How many future signal cycles to consider.")
@@ -699,6 +699,31 @@ def main():
         safety_gap_min=float(args.safety_gap_min),
         route_length=float(args.route_length),  # Passed for ring calculation
     )
+
+    # Persist run configuration for reproducibility/debugging.
+    try:
+        import json
+
+        run_args_path = os.path.join(output_dir, "run_args.json")
+        payload = dict(vars(args))
+        payload.update(
+            {
+                "computed": {
+                    "delta_t_max": float(delta_t_max),
+                    "tl_control_enabled": not bool(args.no_tl_control),
+                },
+                "paths": {
+                    "sumocfg_path": str(sumocfg_path),
+                    "net_xml_path": str(net_xml_path),
+                    "route_xml_path": str(route_xml_path),
+                    "add_xml_path": str(add_xml_path),
+                },
+            }
+        )
+        with open(run_args_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
     collector = MetricsCollector(expected_headway=args.expected_headway)
     collector.simulation_start_time = 0.0
 
@@ -719,6 +744,7 @@ def main():
 
     # Traffic light control (apply algorithm's light strategies)
     tl_control_enabled: bool = not bool(args.no_tl_control)
+    print(f"[run_algorithm_test] TL control enabled: {tl_control_enabled}")
     tl_last_control_time: Dict[str, float] = {}
     tl_control_stats: Dict[str, int] = defaultdict(int)
     tl_accumulated_adjust: Dict[str, float] = defaultdict(float)
@@ -759,6 +785,185 @@ def main():
 
     def is_finite_number(x: object) -> bool:
         return isinstance(x, (int, float)) and math.isfinite(float(x))
+
+    def _is_green_char(ch: str) -> bool:
+        return str(ch) in ("g", "G")
+
+    def _predict_green_segments_from_now(
+        tl_id: str, tl_index: int, t_now: float
+    ) -> Tuple[Optional[str], float, List[Tuple[float, float]]]:
+        """Predict future green segments for a specific TLS connection starting at t_now.
+
+        Returns:
+            (conn_state_char, remaining_to_next_switch_s, segments_abs)
+            - segments_abs are absolute-time intervals [start,end] for which this connection is green,
+              computed by walking the current program phases from the current phase onward.
+        """
+        try:
+            state = traci.trafficlight.getRedYellowGreenState(str(tl_id))
+        except Exception:
+            return None, 0.0, []
+        conn_state = state[int(tl_index)] if 0 <= int(tl_index) < len(state) else ""
+
+        remaining = 0.0
+        try:
+            remaining = float(traci.trafficlight.getNextSwitch(str(tl_id))) - float(t_now)
+            remaining = max(0.0, float(remaining))
+        except Exception:
+            remaining = 0.0
+
+        try:
+            active_program_id = None
+            try:
+                active_program_id = str(traci.trafficlight.getProgram(str(tl_id)))
+            except Exception:
+                active_program_id = None
+
+            programs = traci.trafficlight.getAllProgramLogics(str(tl_id))
+            logic = None
+            if active_program_id:
+                for p in programs or []:
+                    if str(getattr(p, "programID", "")) == str(active_program_id):
+                        logic = p
+                        break
+            if logic is None and programs:
+                logic = programs[0]
+
+            phases = list(getattr(logic, "phases", []) or [])
+            if not phases:
+                return conn_state, float(remaining), []
+
+            cur_idx = int(traci.trafficlight.getPhase(str(tl_id)))
+        except Exception:
+            return conn_state, float(remaining), []
+
+        def _phase_is_green(phase_state: str) -> bool:
+            if int(tl_index) < 0 or int(tl_index) >= len(phase_state):
+                return False
+            return _is_green_char(phase_state[int(tl_index)])
+
+        t = float(t_now)
+        segs: List[Tuple[float, float]] = []
+        # Walk at least one full cycle ahead; use actual remaining time for the current phase.
+        for k in range(max(1, int(len(phases) * 2))):
+            idx = (cur_idx + k) % len(phases)
+            dur = float(remaining) if k == 0 else float(getattr(phases[idx], "duration", 0.0))
+            dur = max(0.0, float(dur))
+            if dur <= 1e-6:
+                continue
+            st = str(getattr(phases[idx], "state", ""))
+            if _phase_is_green(st):
+                segs.append((float(t), float(t + dur)))
+            t += dur
+
+        # Merge contiguous segments (numerical tolerance).
+        merged: List[Tuple[float, float]] = []
+        for a, b in segs:
+            if not merged:
+                merged.append((float(a), float(b)))
+                continue
+            pa, pb = merged[-1]
+            if float(a) <= float(pb) + 1e-6:
+                merged[-1] = (float(pa), float(max(pb, b)))
+            else:
+                merged.append((float(a), float(b)))
+
+        return conn_state, float(remaining), merged
+
+    def _decide_tls_micro_adjust_for_bus(
+        *,
+        bus_id: str,
+        tl_id: str,
+        tl_index: int,
+        tl_dist: float,
+        t_now: float,
+        rec_speed: float,
+        headway_error: float,
+        delta_t_max_s: float,
+    ) -> Tuple[str, float, Dict[str, object]]:
+        """Decide one per-bus *request* for TLS micro adjustment (EXTEND/CALLBACK).
+
+        This is a lightweight, reactive policy used in global mode:
+        - Avoid "helping" a bus that is clearly early (headway too small) to reduce bunching.
+        - EXTEND when the connection is green now but the bus would arrive after green ends.
+        - CALLBACK when the connection is red now and the bus would arrive before next green starts.
+        """
+        diag: Dict[str, object] = {
+            "bus_id": str(bus_id),
+            "tl_id": str(tl_id),
+            "tl_index": int(tl_index),
+            "tl_dist": float(tl_dist),
+            "headway_error": float(headway_error),
+        }
+        if float(delta_t_max_s) <= 1e-6 or float(tl_dist) < 0.0:
+            return "KEEP", 0.0, diag
+
+        # Avoid granting priority to an "early" bus (too close to its front bus), which would
+        # typically worsen bunching. (Headway error = headway - expected_headway.)
+        early_threshold = -2.0  # seconds
+        if float(headway_error) < float(early_threshold):
+            diag["skip_reason"] = "headway_too_small"
+            return "KEEP", 0.0, diag
+
+        v_est = max(0.5, float(rec_speed))
+        t_eta = float(t_now) + float(tl_dist) / v_est
+        diag["t_eta"] = float(t_eta)
+        diag["v_est"] = float(v_est)
+
+        conn_state, remaining, green_segs = _predict_green_segments_from_now(str(tl_id), int(tl_index), float(t_now))
+        diag["conn_state"] = str(conn_state or "")
+        diag["remaining_to_switch"] = float(remaining)
+        if not green_segs:
+            diag["skip_reason"] = "no_green_segments"
+            return "KEEP", 0.0, diag
+
+        is_green_now = _is_green_char(str(conn_state or ""))
+        # Safety margin: request the green change slightly *before* the bus arrival time to reduce
+        # last-moment braking (helps green_wave_rate which counts stops in the last 50m).
+        guard = 1.0  # seconds
+
+        if is_green_now:
+            # Find the current green segment (should start at t_now) and its end.
+            green_end = None
+            for a, b in green_segs:
+                if float(a) <= float(t_now) + 1e-6 <= float(b) + 1e-6:
+                    green_end = float(b)
+                    break
+            if green_end is None:
+                green_end = float(t_now) + float(remaining)
+            diag["green_end"] = float(green_end)
+            dt_need = float(t_eta) - float(green_end) + float(guard)
+            if dt_need > 0.1:
+                dt = float(min(float(dt_need), float(delta_t_max_s)))
+                return "GREEN_EXTEND", float(dt), diag
+            diag["skip_reason"] = "eta_in_green"
+            return "KEEP", 0.0, diag
+
+        # Red now: find the next green segment start.
+        next_start = None
+        next_end = None
+        for a, b in green_segs:
+            if float(a) > float(t_now) + 1e-6:
+                next_start = float(a)
+                next_end = float(b)
+                break
+        if next_start is None:
+            diag["skip_reason"] = "no_future_green"
+            return "KEEP", 0.0, diag
+        diag["next_green_start"] = float(next_start)
+        diag["next_green_end"] = float(next_end) if next_end is not None else None
+        if float(t_eta) >= float(next_start) - 1e-6:
+            diag["skip_reason"] = "eta_after_green_start"
+            return "KEEP", 0.0, diag
+
+        # Need to advance the schedule so that green starts before we arrive.
+        dt_need = float(next_start) - float(t_eta) + float(guard)
+        max_cb = max(0.0, float(remaining) - 0.1)
+        dt = float(min(float(delta_t_max_s), float(max_cb), float(dt_need)))
+        if dt > 0.1:
+            return "GREEN_CALLBACK", float(dt), diag
+        diag["skip_reason"] = "callback_not_feasible"
+        return "KEEP", 0.0, diag
 
     # Random incident behaviors (simulate sudden slow/brake/stop events)
     incidents_enabled: bool = not bool(args.no_incidents)
@@ -1479,6 +1684,98 @@ def main():
                         hier_extra_dwell_by_bus[str(vp.veh_id)] = float(vp.extra_dwell_cmd)
                         hier_exec_mode_stats[str(vp.exec_mode)] += 1
                         recommendations[str(vp.veh_id)] = (float(vp.exec_speed_cmd), "KEEP", 0.0)
+
+                    # Global-mode enhancement: request per-intersection phase micro-adjustment (EXTEND/CALLBACK)
+                    # to help "late" buses (headway too large) avoid red stops and recover headway.
+                    if tl_control_enabled:
+                        buses_by_tl_global: Dict[str, List[Tuple[str, int, float]]] = defaultdict(list)
+                        for bus_id in ordered_buses:
+                            tls_meta = next_tls_for_bus.get(bus_id)
+                            if not tls_meta:
+                                continue
+                            tl_id, tl_index, tl_dist = tls_meta
+                            if float(tl_dist) > float(args.tl_control_distance):
+                                continue
+                            # Planned bus-stop dwell has priority; avoid requesting TSP while the bus is in service.
+                            if bus_id in stop_wait_until:
+                                continue
+                            buses_by_tl_global[str(tl_id)].append((str(bus_id), int(tl_index), float(tl_dist)))
+
+                        for tl_id, items in buses_by_tl_global.items():
+                            if not items:
+                                continue
+                            idx_set = {int(x[1]) for x in items}
+                            if len(idx_set) != 1:
+                                record_quality(
+                                    "global_tl_index_inconsistent",
+                                    message=f"TLS {tl_id}: multiple tl_index observed in global mode: {sorted(idx_set)}; skip TL micro-adjust",
+                                    data={"tl_id": tl_id, "bus_ids": [x[0] for x in items], "tl_indices": sorted(idx_set)},
+                                    severity="warn",
+                                )
+                                continue
+                            tl_index = int(next(iter(idx_set)))
+
+                            scored: List[Tuple[float, float, str]] = []
+                            for b, _idx, dist in items:
+                                h_val = global_headways_map_true.get(str(b))
+                                err = float(h_val) - float(args.expected_headway) if h_val is not None else 0.0
+                                scored.append((float(err), float(dist), str(b)))
+                            # Prefer the bus that is most behind (largest headway error); tie-break by closer distance.
+                            scored.sort(key=lambda x: (-float(x[0]), float(x[1])))
+
+                            chosen = None
+                            chosen_diag: Optional[Dict[str, object]] = None
+                            for err, dist, b in scored:
+                                rec_speed = float(recommendations.get(str(b), (args.max_speed, "KEEP", 0.0))[0])
+                                action, dt, diag = _decide_tls_micro_adjust_for_bus(
+                                    bus_id=str(b),
+                                    tl_id=str(tl_id),
+                                    tl_index=int(tl_index),
+                                    tl_dist=float(dist),
+                                    t_now=float(sim_time),
+                                    rec_speed=float(rec_speed),
+                                    headway_error=float(err),
+                                    delta_t_max_s=float(delta_t_max),
+                                )
+                                if str(action) in ("GREEN_EXTEND", "GREEN_CALLBACK") and float(dt) > 0.0:
+                                    chosen = (str(b), str(action), float(dt), float(err), float(dist))
+                                    chosen_diag = dict(diag)
+                                    break
+
+                            if chosen is None:
+                                continue
+
+                            chosen_bus, tl_action, tl_delta, h_err, tl_dist = chosen
+                            # Attach request to the chosen bus only; TL executor will apply one action per TLS.
+                            cur_speed = float(recommendations.get(chosen_bus, (args.max_speed, "KEEP", 0.0))[0])
+                            recommendations[chosen_bus] = (float(cur_speed), str(tl_action), float(tl_delta))
+
+                            if chosen_bus in hier_per_bus_plan and isinstance(hier_per_bus_plan.get(chosen_bus), dict):
+                                hier_per_bus_plan[chosen_bus]["signal_request"] = {
+                                    "tl_id": str(tl_id),
+                                    "action": str(tl_action),
+                                    "delta_t": float(tl_delta),
+                                    "headway_error": float(h_err),
+                                    "tl_dist": float(tl_dist),
+                                    "diag": chosen_diag,
+                                }
+
+                            # For observability in algo_io dump.
+                            hier_signal_plan_by_tl[str(tl_id)] = {
+                                "action": str(tl_action),
+                                "delta_t": float(tl_delta),
+                                "cost": float(abs(float(tl_delta))),
+                                "infeasible_flag": False,
+                                "predicted_headways": list(plan.predicted_headways),
+                                "objective_breakdown": dict(plan.objective_breakdown),
+                                "debug": {
+                                    "chosen_bus": str(chosen_bus),
+                                    "headway_error": float(h_err),
+                                    "tl_dist": float(tl_dist),
+                                    "request_diag": chosen_diag,
+                                },
+                                "signal_model": {"mode": "global_tls_micro"},
+                            }
 
             else:
                 # Local mode: build per-intersection snapshots (one intersection => one global signal action).
