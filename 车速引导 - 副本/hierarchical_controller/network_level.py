@@ -1521,8 +1521,13 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
             t_travel = float(min(max(float(t_travel_des), float(t_min_rel)), float(t_max_rel)))
         except Exception:
             t_travel = float(t_travel_des)
-        # Important: target_toa should include extra_dwell so L0 doesn't "compensate" by speeding up after holding.
-        target_toa = float(t_now) + float(extra_dwell[i]) + float(t_travel)
+        # target_toa is an absolute timestamp (seconds) for reaching the control horizon.
+        # It should include:
+        #   - pending_stop_duration: remaining planned service time while at_stop (base dwell)
+        #   - extra_dwell: additional holding commanded by the controller
+        # so that L0 can subtract them to recover pure travel time.
+        pending_stop = float(getattr(v, "pending_stop_duration", 0.0) or 0.0)
+        target_toa = float(t_now) + float(pending_stop) + float(extra_dwell[i]) + float(t_travel)
 
         per_vehicle.append(
             VehiclePlan(

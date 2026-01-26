@@ -499,7 +499,7 @@ def main():
     parser.add_argument("--libsumo", action="store_true", default=False, help="Use libsumo backend (faster, no-gui).")
     parser.add_argument("--traci", action="store_true", default=False, help="Use standard TraCI backend (network socket).")
     parser.add_argument("--step-length", type=float, default=0.1, help="SUMO simulation step length (s).")
-    parser.add_argument("--expected-headway", type=float, default=60.0, help="Expected headway (s).")
+    parser.add_argument("--expected-headway", type=float, default=120.0, help="Expected headway (s).")
     parser.add_argument("--min-speed", type=float, default=2.78, help="Min guided speed (m/s). Default: 2.78 m/s = 10 km/h.")
     parser.add_argument("--max-speed", type=float, default=5.56, help="Max guided speed (m/s). Default: 5.56 m/s = 20 km/h.")
     parser.add_argument(
@@ -1676,7 +1676,9 @@ def main():
                             front_gap=front_gap,
                             front_rel_speed=front_rel_speed,
                             global_distance=float(bus_distances.get(bus_id, 0.0)),
-                            pending_stop_duration=0.0,
+                            pending_stop_duration=(
+                                max(0.0, float(stop_wait_until.get(bus_id, sim_time)) - float(sim_time)) if at_stop else 0.0
+                            ),
                             next_tl_id=next_tl_id,
                             next_tl_index=next_tl_index,
                             next_tl_dist=next_tl_dist,
@@ -2006,18 +2008,12 @@ def main():
                     # Build a more accurate green-window model when possible (support non-contiguous green segments).
                     signal_state: HierSignalState = bus_data[chosen_bus]["signal"]
                     try:
-                        if hasattr(extractor, "get_green_segments_abs"):
-                            seg = extractor.get_green_segments_abs(str(tl_id), int(bus_data[chosen_bus]["tl_index"]), float(sim_time))
-                        else:
-                            seg = None
-                        if seg is not None:
-                            cycle_s, segments_abs = seg
-                            # Pick the next/current green segment as the representative single window.
-                            candidates = []
-                            for a, b in segments_abs:
-                                candidates.append((float(a), float(b)))
-                                candidates.append((float(a) + float(cycle_s), float(b) + float(cycle_s)))
-                            candidates = [x for x in candidates if float(x[1]) > float(sim_time) - 1e-6]
+                        # Prefer getNextSwitch-calibrated prediction to avoid drift after setPhaseDuration.
+                        conn_state, remaining, segments_abs = _predict_green_segments_from_now(
+                            str(tl_id), int(bus_data[chosen_bus]["tl_index"]), float(sim_time)
+                        )
+                        if segments_abs:
+                            candidates = [(float(a), float(b)) for a, b in segments_abs if float(b) > float(sim_time) - 1e-6]
                             if candidates:
                                 candidates.sort(key=lambda x: float(x[0]))
                                 rep_start, rep_end = candidates[0]
@@ -2026,11 +2022,12 @@ def main():
                                 rep_end = float(signal_state.green_end_abs)
 
                             signal_state = HierSignalState(
-                                cycle=float(cycle_s),
+                                cycle=float(signal_state.cycle),
                                 green_start_abs=float(rep_start),
                                 green_end_abs=float(rep_end),
                                 green_segments_abs=[(float(a), float(b)) for a, b in segments_abs],
-                                phase_note=f"segments={len(segments_abs)}",
+                                phase_note=f"traci_segments={len(segments_abs)}",
+                                confidence=float(getattr(signal_state, "confidence", 1.0)),
                             )
                     except Exception:
                         # Fallback to the simplified single-window model.

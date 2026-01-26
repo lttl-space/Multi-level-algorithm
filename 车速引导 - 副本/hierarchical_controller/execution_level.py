@@ -85,7 +85,7 @@ def l0_decide_vehicle(
 
     # Check basic reachability under accel limits (soft; we don't block, just mark).
     t_min_travel, t_max_travel = _predict_reachability(vehicle, cfg)
-    target_travel = float(target_toa) - (t_now + dwell)
+    target_travel = float(target_toa) - (t_now + dwell) - float(pending_stop)
     infeasible_kin = bool(target_travel < t_min_travel - 1e-3 or target_travel > t_max_travel + 1e-3)
 
     # Desired acceleration to approach v_ref in one tick.
@@ -213,4 +213,3 @@ def apply_execution(
 
     plan.per_vehicle = updated
     return plan, accel_next
-
