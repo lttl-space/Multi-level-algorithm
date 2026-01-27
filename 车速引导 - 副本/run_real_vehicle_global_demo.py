@@ -46,14 +46,25 @@ def _plan_to_control_frame_output(
     predicted = list(getattr(plan, "predicted_headways", []) or [])
     per_vehicle = list(getattr(plan, "per_vehicle", []) or [])
 
+    stop_dwell_by_id: Dict[str, Any] = {}
+    try:
+        dbg = getattr(plan, "debug", None) or {}
+        stop_dwell_by_id = dict((dbg.get("stop_dwell") or {}).get("per_vehicle") or {})
+    except Exception:
+        stop_dwell_by_id = {}
+
     fleet_control = []
     for i, vp in enumerate(per_vehicle):
+        veh_id = str(getattr(vp, "veh_id"))
         headway = None
         if i < len(predicted):
             headway = float(predicted[i])
+        dwell_dbg = stop_dwell_by_id.get(veh_id) if isinstance(stop_dwell_by_id, dict) else None
+        if not isinstance(dwell_dbg, dict):
+            dwell_dbg = {}
         fleet_control.append(
             {
-                "veh_id": str(getattr(vp, "veh_id")),
+                "veh_id": veh_id,
                 "control_cmd": {
                     "target_speed_mps": float(getattr(vp, "target_speed")),
                     "target_accel_mps2": float(getattr(vp, "target_accel")),
@@ -64,6 +75,11 @@ def _plan_to_control_frame_output(
                     "target_toa_abs": float(getattr(vp, "target_toa")),
                     "exec_mode": str(getattr(vp, "exec_mode")),
                     "predicted_headway_s": headway,
+                    # Predictive stop dwell suggestion (latched before entering the stop).
+                    "planned_stop_dwell_total_s": dwell_dbg.get("planned_total_dwell_s"),
+                    "planned_stop_extra_hold_s": dwell_dbg.get("planned_extra_hold_s"),
+                    "stop_dwell_latched": dwell_dbg.get("latched"),
+                    "stop_dwell_trigger_time_abs": dwell_dbg.get("trigger_time_abs"),
                 },
             }
         )
@@ -131,4 +147,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

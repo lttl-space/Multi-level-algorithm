@@ -1,0 +1,77 @@
+{
+  "header": {
+    "timestamp": 1716963990.0,
+    "frame_id": 1023,
+    "intersection_id": "INT_001"
+  },
+  "signal_info": {
+    "cycle_length": 120.0,
+    "current_phase_status": "G",
+    "confidence": 1.0,
+    "green_windows": [
+      {
+        "start_abs": 1716964010.0,
+        "end_abs": 1716964040.0,
+        "note": "Green window"
+      }
+    ]
+  },
+  "vehicles": [
+    {
+      "veh_id": "BUS_101",
+      "order_index": 0,
+      "state": {
+        "global_distance": 1000.0,
+        "dist_to_stopline": 120.0,
+        "speed_mps": 8.0,
+        "accel_mps2": 0.0,
+        "at_stop": false,
+        "dwell_elapsed_s": 0.0,
+        "pending_stop_remaining_s": 0.0
+      },
+      "perception": {
+        "front_gap_m": 60.0,
+        "front_rel_speed_mps": 0.0
+      },
+      "v2x_info": {
+        "next_tl_id": "INT_001",
+        "next_tl_dist": 500.0,
+        "next_tl_remaining_s": 15.0
+      }
+    },
+    {
+      "veh_id": "BUS_102",
+      "order_index": 1,
+      "state": {
+        "global_distance": 1300.0,
+        "dist_to_stopline": 30.0,
+        "speed_mps": 6.5,
+        "accel_mps2": -0.2,
+        "at_stop": false,
+        "dwell_elapsed_s": 0.0,
+        "pending_stop_remaining_s": 20.0
+      },
+      "perception": {
+        "front_gap_m": 80.0,
+        "front_rel_speed_mps": 0.0
+      },
+      "v2x_info": null
+    },
+    {
+      "veh_id": "BUS_103",
+      "order_index": 2,
+      "state": {
+        "global_distance": 1550.0,
+        "dist_to_stopline": 150.0,
+        "speed_mps": 8.2,
+        "accel_mps2": 0.0,
+        "at_stop": false,
+        "dwell_elapsed_s": 0.0,
+        "pending_stop_remaining_s": 0.0
+      },
+      "perception": null,
+      "v2x_info": null
+    }
+  ]
+}
+

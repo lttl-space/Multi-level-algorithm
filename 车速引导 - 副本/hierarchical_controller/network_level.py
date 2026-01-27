@@ -1480,24 +1480,109 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
     balance = sum((float(h) - float(avg_h)) ** 2 for h in h_best)
     J_best = float(3.0 * float(balance) + 1.0 * float(align))
 
-    # Optional stop holdback (only effective when vehicle.at_stop).
+    # Predictive (one-shot) stop dwell suggestion (for real-vehicle deployment):
+    # - Trigger BEFORE entering the stop (distance-based), compute a fixed dwell suggestion once,
+    #   then keep it unchanged until the stop is passed.
+    # - The actual dwell execution should be enforced by the stop/station module; the controller core
+    #   only reports the suggestion here (it does not "incrementally hold" per tick anymore).
+    #
+    # NOTE:
+    # - We reuse cfg.max_extra_dwell as the maximum additional holding time (seconds).
+    # - Base dwell time should come from input v.pending_stop_duration (planned service time for the upcoming stop).
+    TRIGGER_DIST_M = 50.0
+    ARRIVAL_DIST_M = 5.0
+    k_hold = 0.7
+    max_extra_hold_s = max(0.0, float(getattr(cfg, "max_extra_dwell", 0.0) or 0.0))
+
+    prev_stop_state: Dict[str, Dict[str, object]] = {}
+    if prev_plan is not None and getattr(prev_plan, "debug", None):
+        try:
+            prev_dbg = dict(getattr(prev_plan, "debug") or {})
+            prev_stop_state = dict((prev_dbg.get("stop_dwell") or {}).get("per_vehicle") or {})
+        except Exception:
+            prev_stop_state = {}
+
+    stop_state: Dict[str, Dict[str, object]] = {}
+
+    # Execution-layer dwell remains 0 here; real holding should be applied externally by stop controller.
     extra_dwell: List[float] = [0.0 for _ in range(n)]
-    hold_threshold = 2.0  # seconds
+
     for i, v in enumerate(vehicles):
-        if not bool(v.at_stop):
-            continue
-        slack = max(0.0, float(cfg.max_extra_dwell) - float(v.dwell_elapsed))
-        if slack <= 1e-6:
-            continue
-        # Holdback reacts to the gap to the immediate rear bus (i-1 -> i).
-        # Tail vehicle has no "rear" in the adjacent-only chain.
-        if i <= 0 or not headways_meas:
-            continue
-        behind = float(headways_meas[i - 1])
-        err = float(behind) - float(cfg.H_target)
-        if err > float(hold_threshold):
-            # Extend at most one controller tick per decision (accumulates across ticks if needed).
-            extra_dwell[i] = float(min(slack, dt))
+        veh_id = str(v.veh_id)
+        dist_m = max(0.0, float(v.dist_to_stopline))
+        is_approaching = bool(float(ARRIVAL_DIST_M) < float(dist_m) < float(TRIGGER_DIST_M))
+        seen_arrival = bool(dist_m <= float(ARRIVAL_DIST_M) + 1e-6)
+
+        prev = prev_stop_state.get(veh_id) if isinstance(prev_stop_state, dict) else None
+        if not isinstance(prev, dict):
+            prev = {}
+
+        latched = bool(prev.get("latched", False))
+        prev_seen = bool(prev.get("seen_arrival", False))
+        seen_arrival = bool(seen_arrival or prev_seen)
+
+        planned_total = float(prev.get("planned_total_dwell_s", 0.0) or 0.0) if latched else 0.0
+        planned_extra = float(prev.get("planned_extra_hold_s", 0.0) or 0.0) if latched else 0.0
+        base_dwell = float(prev.get("base_dwell_s", 0.0) or 0.0) if latched else 0.0
+        trig_time = float(prev.get("trigger_time_abs", 0.0) or 0.0) if latched else 0.0
+        trig_dist = float(prev.get("trigger_dist_m", 0.0) or 0.0) if latched else 0.0
+        trig_h_rear = float(prev.get("h_rear_s", 0.0) or 0.0) if latched else 0.0
+        trig_err = float(prev.get("err_rear_s", 0.0) or 0.0) if latched else 0.0
+
+        # Reset latch after we've "arrived" and then moved away beyond trigger distance (next stop).
+        if latched and seen_arrival and float(dist_m) >= float(TRIGGER_DIST_M) + 1e-6:
+            latched = False
+            planned_total = 0.0
+            planned_extra = 0.0
+            base_dwell = 0.0
+            trig_time = 0.0
+            trig_dist = 0.0
+            trig_h_rear = 0.0
+            trig_err = 0.0
+            seen_arrival = False
+
+        # One-shot trigger (distance-based) to compute a fixed dwell suggestion.
+        if is_approaching and not latched:
+            # Base dwell should be provided by upstream as the planned service time for this upcoming stop.
+            base_dwell = max(0.0, float(getattr(v, "pending_stop_duration", 0.0) or 0.0))
+
+            h_rear = None
+            if i > 0 and headways_meas:
+                try:
+                    h_rear = float(headways_meas[i - 1])
+                except Exception:
+                    h_rear = None
+
+            err = float(h_rear) - float(cfg.H_target) if h_rear is not None else 0.0
+            extra = float(k_hold) * float(err) if float(err) > 0.0 else 0.0
+            planned_extra = float(max(0.0, min(float(max_extra_hold_s), float(extra))))
+            planned_total = float(base_dwell) + float(planned_extra)
+
+            latched = True
+            trig_time = float(t_now)
+            trig_dist = float(dist_m)
+            trig_h_rear = float(h_rear) if h_rear is not None else 0.0
+            trig_err = float(err)
+
+        stop_state[veh_id] = {
+            "latched": bool(latched),
+            "planned_total_dwell_s": float(planned_total) if latched else 0.0,
+            "planned_extra_hold_s": float(planned_extra) if latched else 0.0,
+            "base_dwell_s": float(base_dwell) if latched else 0.0,
+            "trigger_time_abs": float(trig_time) if latched else 0.0,
+            "trigger_dist_m": float(trig_dist) if latched else 0.0,
+            "h_rear_s": float(trig_h_rear) if latched else 0.0,
+            "err_rear_s": float(trig_err) if latched else 0.0,
+            "dist_to_stop_m": float(dist_m),
+            "is_approaching": bool(is_approaching),
+            "seen_arrival": bool(seen_arrival),
+            "params": {
+                "trigger_dist_m": float(TRIGGER_DIST_M),
+                "arrival_dist_m": float(ARRIVAL_DIST_M),
+                "k_hold": float(k_hold),
+                "max_extra_hold_s": float(max_extra_hold_s),
+            },
+        }
 
     # Convert desired speeds to per-vehicle ToA using the provided dist_to_stopline as a control horizon.
     # (The execution layer will further clamp by accel/jerk/safety.)
@@ -1569,5 +1654,8 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
             "v_cruise": float(v_cruise),
             "per_vehicle_signal": per_vehicle_signal,
             "per_vehicle_signal_request": per_vehicle_signal_request,
+            "stop_dwell": {
+                "per_vehicle": stop_state,
+            },
         },
     )

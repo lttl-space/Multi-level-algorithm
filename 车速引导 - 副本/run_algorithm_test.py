@@ -998,6 +998,13 @@ def main():
     stop_wait_until: Dict[str, float] = {}
     stop_waiting_at: Dict[str, str] = {}
     stop_wait_started_at: Dict[str, float] = {}
+    # Predictive stop dwell planning (one-shot before entering stop) for global mode.
+    # This emulates real-vehicle "compute once before arriving, then execute fixed dwell" behavior.
+    predictive_stop_dwell_enabled: bool = str(args.control_mode) == "global"
+    stop_dwell_trigger_dist_m: float = 50.0
+    stop_dwell_arrival_guard_m: float = 5.0
+    stop_dwell_k_hold: float = 0.7
+    planned_stop_dwell: Dict[str, Dict[str, object]] = {}
 
     sumo_process: Optional[subprocess.Popen] = None
     try:
@@ -1189,6 +1196,8 @@ def main():
                 configured_buses.add(bus_id)
 
             # Update metrics + detect events
+            lane_id_by_bus: Dict[str, str] = {}
+            lane_pos_by_bus: Dict[str, float] = {}
             for bus_id in active_buses:
                 prev_stopped = False
                 if bus_id in collector.buses:
@@ -1204,6 +1213,8 @@ def main():
                         x, y = None, None
                 except traci.exceptions.TraCIException:
                     continue
+                lane_id_by_bus[str(bus_id)] = str(lane_id)
+                lane_pos_by_bus[str(bus_id)] = float(lane_pos)
 
                 # Keep buses circulating when entering E90.
                 if edge_id == "E90":
@@ -1229,6 +1240,7 @@ def main():
                     # Optional: record loop boundary as a "station" for extra diagnostics
                     collector.record_station_arrival(bus_id, collector.start_edge, sim_time)
                     served_stops_in_loop[bus_id] = set()
+                    planned_stop_dwell.pop(str(bus_id), None)
 
                 # Bus stop arrival detection (once per visit)
                 per_bus_state = stop_inside_state.setdefault(bus_id, {})
@@ -1250,6 +1262,16 @@ def main():
                         served_stops_in_loop[bus_id].add(stop_id)
 
                         this_stop_duration = float(stop_duration_by_bus.get(str(bus_id), float(stop_duration_s)))
+                        if predictive_stop_dwell_enabled:
+                            planned = planned_stop_dwell.get(str(bus_id))
+                            if isinstance(planned, dict) and str(planned.get("stop_id") or "") == str(stop_id):
+                                try:
+                                    dur = float(planned.get("planned_total_dwell_s", this_stop_duration))
+                                    if dur > 0.0:
+                                        this_stop_duration = float(dur)
+                                except Exception:
+                                    pass
+                                planned_stop_dwell.pop(str(bus_id), None)
                         collector.record_planned_stop(bus_id, this_stop_duration)
                         stop_wait_until[bus_id] = sim_time + this_stop_duration
                         stop_waiting_at[bus_id] = stop_id
@@ -1586,6 +1608,78 @@ def main():
             global_headways_map_true: Dict[str, float] = dict(realtime_spacetime_gaps)  # true spacetime/station headway
             global_headways_map: Dict[str, float] = dict(global_headways_map_ctrl)
             global_headways_map.update(global_headways_map_true)
+
+            # Predictive stop dwell planning: compute ONCE while approaching the next stop, then latch.
+            if predictive_stop_dwell_enabled:
+                max_extra = max(0.0, float(args.max_extra_dwell))
+                H_target = float(args.expected_headway)
+                for idx, bus_id in enumerate(ordered_buses):
+                    bus_id = str(bus_id)
+                    if bus_id in stop_wait_until:
+                        continue
+                    lane_id = lane_id_by_bus.get(bus_id)
+                    lane_pos = lane_pos_by_bus.get(bus_id)
+                    if lane_id is None or lane_pos is None:
+                        continue
+
+                    served = served_stops_in_loop.get(bus_id, set())
+                    # Find the nearest upcoming stop on the current lane.
+                    next_stop_id = None
+                    next_stop_dist = None
+                    for stop_id, stop_def in bus_stops.items():
+                        if stop_id in served:
+                            continue
+                        if str(stop_def.lane_id) != str(lane_id):
+                            continue
+                        dist_to_stop = float(stop_def.start_pos) - float(lane_pos)
+                        if dist_to_stop <= 0.0:
+                            continue
+                        if next_stop_dist is None or float(dist_to_stop) < float(next_stop_dist):
+                            next_stop_dist = float(dist_to_stop)
+                            next_stop_id = str(stop_id)
+
+                    if next_stop_id is None or next_stop_dist is None:
+                        continue
+                    if not (float(stop_dwell_arrival_guard_m) < float(next_stop_dist) < float(stop_dwell_trigger_dist_m)):
+                        continue
+
+                    prev = planned_stop_dwell.get(bus_id)
+                    if isinstance(prev, dict) and str(prev.get("stop_id") or "") == str(next_stop_id):
+                        continue
+
+                    # Headway to rear bus (i-1 -> i). Tail bus has no rear.
+                    h_rear = None
+                    if idx > 0:
+                        rear_bus = str(ordered_buses[idx - 1])
+                        try:
+                            raw = global_headways_map.get(rear_bus)
+                            if raw is not None and float(raw) >= 0.0:
+                                h_rear = float(raw)
+                        except Exception:
+                            h_rear = None
+
+                    err = float(h_rear) - float(H_target) if h_rear is not None else 0.0
+                    extra = float(stop_dwell_k_hold) * max(0.0, float(err))
+                    extra = float(min(float(max_extra), float(extra)))
+                    base = float(stop_duration_by_bus.get(str(bus_id), float(stop_duration_s)))
+                    planned_total = float(base) + float(extra)
+
+                    planned_stop_dwell[bus_id] = {
+                        "stop_id": str(next_stop_id),
+                        "planned_total_dwell_s": float(planned_total),
+                        "planned_extra_hold_s": float(extra),
+                        "base_dwell_s": float(base),
+                        "trigger_time": float(sim_time),
+                        "trigger_dist_m": float(next_stop_dist),
+                        "h_rear_s": float(h_rear) if h_rear is not None else None,
+                        "err_rear_s": float(err),
+                        "params": {
+                            "trigger_dist_m": float(stop_dwell_trigger_dist_m),
+                            "arrival_guard_m": float(stop_dwell_arrival_guard_m),
+                            "k_hold": float(stop_dwell_k_hold),
+                            "max_extra_hold_s": float(max_extra),
+                        },
+                    }
 
             if str(args.control_mode) == "global":
                 # Control horizon distance (meters) used only to translate speed setpoints into ToA for L0.
@@ -2546,11 +2640,14 @@ def main():
                 # Bus stop dwell has priority over algorithm speed guidance
                 wait_until = stop_wait_until.get(bus_id)
                 if wait_until is not None:
-                    # Allow extending dwell while the bus is already in stop control.
-                    extra = float(hier_extra_dwell_by_bus.get(bus_id, 0.0))
-                    if extra > 0.0:
-                        stop_wait_until[bus_id] = max(float(stop_wait_until[bus_id]), float(sim_time) + float(extra))
-                        wait_until = stop_wait_until.get(bus_id)
+                    # In global predictive-dwell mode, dwell time is computed once before entering the stop
+                    # and must not be updated incrementally while dwelling.
+                    if not predictive_stop_dwell_enabled:
+                        # Allow extending dwell while the bus is already in stop control (legacy behavior).
+                        extra = float(hier_extra_dwell_by_bus.get(bus_id, 0.0))
+                        if extra > 0.0:
+                            stop_wait_until[bus_id] = max(float(stop_wait_until[bus_id]), float(sim_time) + float(extra))
+                            wait_until = stop_wait_until.get(bus_id)
 
                     # record dwell in snapshot
                     try:

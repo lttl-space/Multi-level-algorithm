@@ -110,6 +110,7 @@ snapshot = parsed.snapshot
 - `real_vehicle_examples/controller_config.json`
 - `real_vehicle_examples/control_frame_input_basic.json`（3 车行驶场景）
 - `real_vehicle_examples/control_frame_input_stop.json`（含 at_stop + pending_stop_remaining_s 场景）
+- `real_vehicle_examples/control_frame_input_approach_stop.json`（触发“进站前一次性驻站时间建议”的场景）
 
 ### 4.2 命令行验证（适配结果自检）
 
@@ -134,3 +135,5 @@ python run_real_vehicle_global_demo.py \
 
 - `plan_internal.json`：核心 `Plan` 的直接序列化（用于核对 `exec_speed_cmd/exec_mode/target_toa`）
 - `control_frame_output.json`：把 `Plan` 映射到你定义的输出协议结构（仅示例，用于联调）
+
+> 预测式驻站建议输出位置：`plan.debug["stop_dwell"]["per_vehicle"][veh_id]`；demo 会把它映射到 `control_frame_output.json` 的 `fleet_control[].debug_info.planned_stop_dwell_total_s`。
