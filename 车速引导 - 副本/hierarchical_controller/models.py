@@ -204,6 +204,7 @@ class VehiclePlan:
     extra_dwell_cmd: float  # seconds, only effective if at_stop
     exec_speed_cmd: float  # m/s, after safety/comfort clamps
     exec_mode: str  # NORMAL / SAFETY_CLAMP / INFEASIBLE_FALLBACK / ACCEL_CLAMP / JERK_CLAMP
+    accumulated_error: float = 0.0  # Integral error state for PID control
 
 
 @dataclass

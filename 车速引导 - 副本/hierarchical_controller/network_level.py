@@ -1104,27 +1104,48 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
     guard_end_s = 0.5  # seconds margin to avoid arriving at phase boundary
     guard_req_s = 1.0  # seconds margin for EXTEND/CALLBACK request
     k_d = float(0.35)  # feedforward gain on front_rel_speed (dimensionless)
-    err_deadband_s = 1.5  # seconds; small errors treated as zero (helps "stable -> return to cruise")
-    adaptive_gain_slope = 0.08
-    adaptive_gain_cap = 2.0
+    err_deadband_s = 0.0  # lyf 逻辑：不使用误差死区
+    k_i = 1.0  # lyf 逻辑：积分项
+    k_d2 = 0.15  # lyf 逻辑：leader-of-leader 前馈
+    emergency_accel_thresh = -3.5  # m/s^2，紧急制动判定阈值
 
     prev_by_id: Dict[str, float] = {}
     prev_accel_by_id: Dict[str, float] = {}
+    prev_accum_error_by_id: Dict[str, float] = {}
+    prev_debug_accum: Dict[str, float] = {}
     if prev_plan is not None:
         try:
-            prev_by_id = {}
-            prev_accel_by_id = {}
+            prev_dbg = dict(getattr(prev_plan, "debug") or {})
+            prev_debug_accum = dict(prev_dbg.get("speed_integral_accum_error") or {})
+        except Exception:
+            prev_debug_accum = {}
+        try:
             for vp in prev_plan.per_vehicle:
-                prev_by_id[str(vp.veh_id)] = float(getattr(vp, "target_speed", 0.0))
-                prev_accel_by_id[str(vp.veh_id)] = float(getattr(vp, "target_accel", 0.0))
+                veh_id_prev = str(vp.veh_id)
+                prev_by_id[veh_id_prev] = float(getattr(vp, "target_speed", 0.0))
+                prev_accel_by_id[veh_id_prev] = float(getattr(vp, "target_accel", 0.0))
+                accum_val = getattr(vp, "accumulated_error", None)
+                if accum_val is None:
+                    accum_val = prev_debug_accum.get(veh_id_prev, 0.0)
+                prev_accum_error_by_id[veh_id_prev] = float(accum_val or 0.0)
         except Exception:
             prev_by_id = {}
             prev_accel_by_id = {}
+            prev_accum_error_by_id = {}
+
+    # lyf 逻辑：事件触发的后向增益放大（紧急制动场景）
+    is_emergency_global = False
+    for v_check in vehicles:
+        if v_check.accel is not None and float(v_check.accel) < float(emergency_accel_thresh):
+            is_emergency_global = True
+            break
+    k_rear_eff_global = float(k_rear) * (2.5 if is_emergency_global else 1.0)
 
     per_vehicle_signal: Dict[str, object] = {}
     per_vehicle_signal_request: Dict[str, object] = {}
 
     v_best: List[float] = [float(v_cruise) for _ in range(n)]
+    new_accum_error_by_id: Dict[str, float] = {}
     for i in reversed(range(n)):
         veh = vehicles[i]
         veh_id = str(veh.veh_id)
@@ -1133,7 +1154,7 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
         e_front = float(errors[i]) if i < len(errors) else 0.0
         e_rear = float(errors[i - 1]) if i - 1 >= 0 else 0.0
         is_early = bool(i < len(errors) and float(e_front) < float(early_threshold_s))
-        balanced = bool(abs(float(e_front)) <= float(err_deadband_s) and abs(float(e_rear)) <= float(err_deadband_s))
+        balanced = False
 
         # Reference speed (feedforward): head bus uses v_cruise; others follow planned front bus speed.
         v_anchor = float(v_cruise) if i >= n - 1 else float(v_best[i + 1])
@@ -1152,6 +1173,12 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
             v_anchor = min(float(v_anchor), float(v_cap))
 
         ff = float(k_d) * float(veh.front_rel_speed) if veh.front_rel_speed is not None else 0.0
+        # lyf 逻辑：leader-of-leader 前馈（2nd order）
+        if i + 2 < n:
+            veh_l2 = vehicles[i + 2]
+            v_l2_val = max(0.0, float(veh_l2.speed))
+            dv2 = float(v_l2_val) - float(v_self)
+            ff += float(k_d2) * float(dv2)
 
         # Jerk/accel-aware speed change limit (helps mitigate L2 target_toa vs L0 jerk clamp mismatch).
         a_prev = prev_accel_by_id.get(str(veh_id))
@@ -1173,11 +1200,24 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
                 v_max_cmd = float(hi)
 
         e_front_eff = 0.0 if abs(float(e_front)) <= float(err_deadband_s) else float(e_front)
+        # lyf 逻辑：积分项（带防 windup）
+        prev_accum = float(prev_accum_error_by_id.get(str(veh_id), 0.0))
+        new_accum = float(prev_accum) + float(e_front_eff) * float(dt)
+        accum_limit = 200.0
+        new_accum = max(-float(accum_limit), min(float(accum_limit), float(new_accum)))
+        new_accum_error_by_id[str(veh_id)] = float(new_accum)
+        v_integral = float(k_i) * float(new_accum)
+
         e_rear_eff = 0.0 if abs(float(e_rear)) <= float(err_deadband_s) else float(e_rear)
-        adaptive_mag = max(0.0, abs(float(e_rear_eff)) - float(err_deadband_s))
-        adaptive_scale = min(float(adaptive_gain_cap), 1.0 + float(adaptive_gain_slope) * float(adaptive_mag))
-        k_rear_eff = float(k_rear) * float(adaptive_scale)
-        v_des = float(v_anchor) + float(k_front) * float(e_front_eff) - float(k_rear_eff) * float(e_rear_eff) + float(ff)
+        k_rear_eff = float(k_rear_eff_global)
+        adaptive_scale = 1.0
+        v_des = (
+            float(v_anchor)
+            + float(k_front) * float(e_front_eff)
+            - float(k_rear_eff) * float(e_rear_eff)
+            + float(ff)
+            + float(v_integral)
+        )
 
         # Light smoothing to reduce jitter (by vehicle id).
         if veh_id in prev_by_id:
@@ -1205,6 +1245,14 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
             "k_rear": float(k_rear),
             "k_rear_eff": float(k_rear_eff),
             "adaptive_scale": float(adaptive_scale),
+            "prev_accum_error": float(prev_accum),
+            "accum_error": float(new_accum),
+            "v_integral": float(v_integral),
+            "k_i": float(k_i),
+            "k_d2": float(k_d2),
+            "is_emergency_global": bool(is_emergency_global),
+            "k_rear_eff_global": float(k_rear_eff_global),
+            "err_deadband_s": float(err_deadband_s),
             "balanced": bool(balanced),
         }
 
@@ -1640,6 +1688,7 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
                 extra_dwell_cmd=float(extra_dwell[i]),
                 exec_speed_cmd=0.0,
                 exec_mode="PENDING",
+                accumulated_error=float(new_accum_error_by_id.get(str(v.veh_id), 0.0)),
             )
         )
 
@@ -1671,6 +1720,14 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
             "v_cruise": float(v_cruise),
             "per_vehicle_signal": per_vehicle_signal,
             "per_vehicle_signal_request": per_vehicle_signal_request,
+            "speed_integral_accum_error": {str(k): float(v) for k, v in new_accum_error_by_id.items()},
+            "speed_control_meta": {
+                "is_emergency_global": bool(is_emergency_global),
+                "k_rear_eff_global": float(k_rear_eff_global),
+                "err_deadband_s": float(err_deadband_s),
+                "k_i": float(k_i),
+                "k_d2": float(k_d2),
+            },
             "stop_dwell": {
                 "per_vehicle": stop_state,
             },

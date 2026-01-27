@@ -499,7 +499,7 @@ def main():
     parser.add_argument("--libsumo", action="store_true", default=False, help="Use libsumo backend (faster, no-gui).")
     parser.add_argument("--traci", action="store_true", default=False, help="Use standard TraCI backend (network socket).")
     parser.add_argument("--step-length", type=float, default=0.1, help="SUMO simulation step length (s).")
-    parser.add_argument("--expected-headway", type=float, default=120.0, help="Expected headway (s).")
+    parser.add_argument("--expected-headway", type=float, default=60.0, help="Expected headway (s).")
     parser.add_argument("--min-speed", type=float, default=2.78, help="Min guided speed (m/s). Default: 2.78 m/s = 10 km/h.")
     parser.add_argument("--max-speed", type=float, default=5.56, help="Max guided speed (m/s). Default: 5.56 m/s = 20 km/h.")
     parser.add_argument(
@@ -543,7 +543,7 @@ def main():
     parser.add_argument("--switch-penalty", type=float, default=0.5, help="Switching penalty weight (stability).")
     parser.add_argument("--max-extra-dwell", type=float, default=10.0, help="Max additional dwell allowed at stops (s).")
     parser.add_argument("--safety-gap-min", type=float, default=7.0, help="Min physical gap for safety clamp (m).")
-    parser.add_argument("--target-loops", type=int, default=5, help="Stop when bus_3 completes N loops.")
+    parser.add_argument("--target-loops", type=int, default=10, help="Stop when bus_3 completes N loops.")
     parser.add_argument("--max-sim-time", type=float, default=20000.0, help="Safety cap for simulation time (s).")
     parser.add_argument("--seed", type=int, default=None, help="SUMO random seed.")
     parser.add_argument(
