@@ -1,0 +1,160 @@
+{
+  "t_now": 1716964000.5,
+  "intersection_id": "FLEET",
+  "signal_action": {
+    "action": "KEEP",
+    "delta_t": 0.0,
+    "cost": 0.0
+  },
+  "per_vehicle": [
+    {
+      "veh_id": "BUS_101",
+      "target_toa": 1716964026.8157895,
+      "target_speed": 7.600000003623962,
+      "target_accel": -0.8999999963760379,
+      "extra_dwell_cmd": 0.0,
+      "exec_speed_cmd": 7.600000003623962,
+      "exec_mode": "NORMAL"
+    },
+    {
+      "veh_id": "BUS_102",
+      "target_toa": 1716964024.0294118,
+      "target_speed": 8.499999989867211,
+      "target_accel": 0.49999998986721117,
+      "extra_dwell_cmd": 0.0,
+      "exec_speed_cmd": 8.499999989867211,
+      "exec_mode": "NORMAL"
+    },
+    {
+      "veh_id": "BUS_103",
+      "target_toa": 1716964028.2777777,
+      "target_speed": 7.20000002746582,
+      "target_accel": -0.9999999725341793,
+      "extra_dwell_cmd": 0.0,
+      "exec_speed_cmd": 7.20000002746582,
+      "exec_mode": "NORMAL"
+    }
+  ],
+  "predicted_headways": [
+    10.79913606911447,
+    17.998560115190784
+  ],
+  "objective_breakdown": {
+    "J_total": 104.38618042306078,
+    "align": 26.638620530228003,
+    "balance": 25.91585329761093,
+    "v_nom": 13.89,
+    "v_avg": 8.233333333333333,
+    "v_cruise": 8.33,
+    "k_front": 0.6874666666666668,
+    "k_rear": 0.41248000000000007,
+    "k_d": 0.35,
+    "exec_speed_error_mae": 0.0,
+    "exec_safety_clamp_count": 0.0,
+    "exec_accel_clamp_count": 0.0,
+    "exec_jerk_clamp_count": 0.0,
+    "exec_infeasible_time_count": 0.0,
+    "exec_infeasible_kin_count": 0.0
+  },
+  "infeasible_flag": false,
+  "notes": [
+    "Fleet-global controller: adjacent headway balance + target tracking."
+  ],
+  "debug": {
+    "gaps_m": [
+      150.0,
+      250.0
+    ],
+    "headways_geom": [
+      10.79913606911447,
+      17.998560115190784
+    ],
+    "headways_meas": [
+      10.79913606911447,
+      17.998560115190784
+    ],
+    "headways_source": [
+      "geom",
+      "geom"
+    ],
+    "speeds_des": [
+      7.6,
+      8.5,
+      7.199999999999999
+    ],
+    "v_cruise": 8.33,
+    "per_vehicle_signal": {
+      "BUS_103": {
+        "v_anchor": 8.33,
+        "v_cap": 13.89,
+        "ff": 0.0,
+        "a_prev": 0.0,
+        "v_rate_lo": 7.199999999999999,
+        "v_rate_hi": 9.2,
+        "v_min_cmd": 7.199999999999999,
+        "v_max_cmd": 9.2,
+        "e_front_eff": 0.0,
+        "e_rear_eff": 2.9985601151907844,
+        "balanced": false,
+        "tl_id": "INT_001",
+        "tl_dist": 500.0,
+        "conn_state": "",
+        "remaining_to_switch": 15.0,
+        "green_intervals": [],
+        "arrive_in_green": false,
+        "eco_speed": 52.63157894736842,
+        "next_green_start": 1716964010.0,
+        "next_green_end": 1716964040.0,
+        "t_min_eta": 1716964054.884058,
+        "t_max_eta": 1716964069.9097223
+      },
+      "BUS_102": {
+        "v_anchor": 7.199999999999999,
+        "v_cap": 8.5,
+        "ff": 0.0,
+        "a_prev": 0.0,
+        "v_rate_lo": 7.0,
+        "v_rate_hi": 9.0,
+        "v_min_cmd": 7.0,
+        "v_max_cmd": 8.5,
+        "e_front_eff": 2.9985601151907844,
+        "e_rear_eff": -4.2008639308855305,
+        "balanced": false,
+        "tl_id": "INT_001",
+        "tl_dist": 500.0,
+        "conn_state": "",
+        "remaining_to_switch": 15.0,
+        "green_intervals": [],
+        "arrive_in_green": false,
+        "eco_speed": 52.63157894736842,
+        "next_green_start": 1716964010.0,
+        "next_green_end": 1716964040.0,
+        "t_min_eta": 1716964059.3333333,
+        "t_max_eta": 1716964071.892857
+      },
+      "BUS_101": {
+        "v_anchor": 8.5,
+        "v_cap": 9.5,
+        "ff": 0.175,
+        "a_prev": 0.1,
+        "v_rate_lo": 7.6,
+        "v_rate_hi": 9.6,
+        "v_min_cmd": 7.6,
+        "v_max_cmd": 9.5,
+        "e_front_eff": -4.2008639308855305,
+        "e_rear_eff": 0.0,
+        "balanced": false,
+        "tl_id": "INT_001",
+        "tl_dist": 500.0,
+        "conn_state": "",
+        "remaining_to_switch": 15.0,
+        "green_intervals": [],
+        "arrive_in_green": false,
+        "eco_speed": 52.63157894736842,
+        "next_green_start": 1716964010.0,
+        "next_green_end": 1716964040.0
+      }
+    },
+    "per_vehicle_signal_request": {}
+  }
+}

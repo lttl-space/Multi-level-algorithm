@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import json
+import time
+from typing import Any, Dict, Optional
+
+from hierarchical_controller import HierarchicalController
+from hierarchical_controller.real_vehicle_adapter import load_snapshot_from_control_frame
+
+
+def _plan_to_control_frame_output(
+    *,
+    frame_id: Optional[int],
+    plan: Any,
+    compute_latency_ms: float,
+) -> Dict[str, Any]:
+    # Map Plan -> user-facing control_frame_output.json shape (global mode).
+    # Notes:
+    # - global core plan.signal_action is always KEEP; if plan.debug contains per_vehicle_signal_request,
+    #   pick the highest-priority request as an example output for V2I.
+    signal_request = None
+    try:
+        dbg = getattr(plan, "debug", None) or {}
+        reqs = dbg.get("per_vehicle_signal_request") or {}
+        if isinstance(reqs, dict) and reqs:
+            best = None
+            for _veh_id, req in reqs.items():
+                if not isinstance(req, dict):
+                    continue
+                score = float(req.get("priority_score", 0.0) or 0.0)
+                if best is None or score > float(best[0]):
+                    best = (score, req)
+            if best is not None:
+                req = dict(best[1])
+                signal_request = {
+                    "intersection_id": str(req.get("tl_id") or ""),
+                    "action": str(req.get("action") or "KEEP"),
+                    "param_delta_t": float(req.get("delta_t") or 0.0),
+                    "priority_level": 1,
+                }
+    except Exception:
+        signal_request = None
+
+    predicted = list(getattr(plan, "predicted_headways", []) or [])
+    per_vehicle = list(getattr(plan, "per_vehicle", []) or [])
+
+    fleet_control = []
+    for i, vp in enumerate(per_vehicle):
+        headway = None
+        if i < len(predicted):
+            headway = float(predicted[i])
+        fleet_control.append(
+            {
+                "veh_id": str(getattr(vp, "veh_id")),
+                "control_cmd": {
+                    "target_speed_mps": float(getattr(vp, "target_speed")),
+                    "target_accel_mps2": float(getattr(vp, "target_accel")),
+                    "exec_speed_cmd_mps": float(getattr(vp, "exec_speed_cmd")),
+                    "extra_dwell_s": float(getattr(vp, "extra_dwell_cmd")),
+                },
+                "debug_info": {
+                    "target_toa_abs": float(getattr(vp, "target_toa")),
+                    "exec_mode": str(getattr(vp, "exec_mode")),
+                    "predicted_headway_s": headway,
+                },
+            }
+        )
+
+    cost = None
+    try:
+        bd = dict(getattr(plan, "objective_breakdown", {}) or {})
+        cost = float(bd.get("J_total")) if "J_total" in bd else None
+    except Exception:
+        cost = None
+
+    return {
+        "header": {
+            "timestamp": float(getattr(plan, "t_now")),
+            "frame_id": frame_id,
+            "compute_latency_ms": int(round(float(compute_latency_ms))),
+            "status": "OK",
+        },
+        "signal_request": signal_request,
+        "fleet_control": fleet_control,
+        "system_meta": {
+            "infeasible_flag": bool(getattr(plan, "infeasible_flag", False)),
+            "optimization_cost": cost,
+        },
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Offline demo: real-vehicle JSON -> Snapshot -> global plan.")
+    parser.add_argument("--config", required=True, help="Path to controller_config.json.")
+    parser.add_argument("--input", required=True, help="Path to control_frame_input.json.")
+    parser.add_argument("--out-plan", default="plan_internal.json", help="Output path for internal Plan JSON.")
+    parser.add_argument(
+        "--out-control-frame",
+        default="control_frame_output.json",
+        help="Output path for mapped control_frame_output.json.",
+    )
+    args = parser.parse_args()
+
+    parsed = load_snapshot_from_control_frame(
+        control_frame_input_path=str(args.input),
+        controller_config_path=str(args.config),
+    )
+
+    controller = HierarchicalController()
+    t0 = time.perf_counter()
+    plan = controller.step_fleet(parsed.snapshot)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+
+    # Dump internal plan (dataclass -> dict)
+    with open(str(args.out_plan), "w", encoding="utf-8") as f:
+        json.dump(asdict(plan), f, indent=2, ensure_ascii=False)
+
+    # Dump mapped control-frame output (user protocol)
+    out = _plan_to_control_frame_output(frame_id=parsed.meta.frame_id, plan=plan, compute_latency_ms=dt_ms)
+    with open(str(args.out_control_frame), "w", encoding="utf-8") as f:
+        json.dump(out, f, indent=2, ensure_ascii=False)
+
+    print(
+        f"[demo] OK frame_id={parsed.meta.frame_id} vehicles={len(parsed.snapshot.vehicles)} "
+        f"latency_ms={dt_ms:.1f} out_plan={args.out_plan} out_cf={args.out_control_frame}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

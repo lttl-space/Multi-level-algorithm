@@ -1,0 +1,20 @@
+{
+  "v_min": 1.0,
+  "v_max": 13.89,
+  "a_min": -2.0,
+  "a_max": 1.5,
+  "jerk_max": 1.0,
+  "H_target": 15.0,
+  "h_min": 5.0,
+  "delta_t_max": 10.0,
+  "horizon_cycles": 3,
+  "top_m": 6,
+  "time_step": 1.0,
+  "sample_per_window": 5,
+  "switch_penalty": 0.2,
+  "max_extra_dwell": 20.0,
+  "safety_gap_min": 5.0,
+  "route_length": 3000.0,
+  "v_cruise": 8.33
+}
+

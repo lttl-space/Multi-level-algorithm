@@ -1,0 +1,57 @@
+{
+  "header": {
+    "timestamp": 1716964000.5,
+    "frame_id": 1024,
+    "compute_latency_ms": 0,
+    "status": "OK"
+  },
+  "signal_request": null,
+  "fleet_control": [
+    {
+      "veh_id": "BUS_101",
+      "control_cmd": {
+        "target_speed_mps": 7.600000003623962,
+        "target_accel_mps2": -0.8999999963760379,
+        "exec_speed_cmd_mps": 7.600000003623962,
+        "extra_dwell_s": 0.0
+      },
+      "debug_info": {
+        "target_toa_abs": 1716964026.8157895,
+        "exec_mode": "NORMAL",
+        "predicted_headway_s": 10.79913606911447
+      }
+    },
+    {
+      "veh_id": "BUS_102",
+      "control_cmd": {
+        "target_speed_mps": 8.499999989867211,
+        "target_accel_mps2": 0.49999998986721117,
+        "exec_speed_cmd_mps": 8.499999989867211,
+        "extra_dwell_s": 0.0
+      },
+      "debug_info": {
+        "target_toa_abs": 1716964024.0294118,
+        "exec_mode": "NORMAL",
+        "predicted_headway_s": 17.998560115190784
+      }
+    },
+    {
+      "veh_id": "BUS_103",
+      "control_cmd": {
+        "target_speed_mps": 7.20000002746582,
+        "target_accel_mps2": -0.9999999725341793,
+        "exec_speed_cmd_mps": 7.20000002746582,
+        "extra_dwell_s": 0.0
+      },
+      "debug_info": {
+        "target_toa_abs": 1716964028.2777777,
+        "exec_mode": "NORMAL",
+        "predicted_headway_s": null
+      }
+    }
+  ],
+  "system_meta": {
+    "infeasible_flag": false,
+    "optimization_cost": 104.38618042306078
+  }
+}
