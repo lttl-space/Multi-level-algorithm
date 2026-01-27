@@ -1105,6 +1105,8 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
     guard_req_s = 1.0  # seconds margin for EXTEND/CALLBACK request
     k_d = float(0.35)  # feedforward gain on front_rel_speed (dimensionless)
     err_deadband_s = 1.5  # seconds; small errors treated as zero (helps "stable -> return to cruise")
+    adaptive_gain_slope = 0.08
+    adaptive_gain_cap = 2.0
 
     prev_by_id: Dict[str, float] = {}
     prev_accel_by_id: Dict[str, float] = {}
@@ -1172,7 +1174,10 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
 
         e_front_eff = 0.0 if abs(float(e_front)) <= float(err_deadband_s) else float(e_front)
         e_rear_eff = 0.0 if abs(float(e_rear)) <= float(err_deadband_s) else float(e_rear)
-        v_des = float(v_anchor) + float(k_front) * float(e_front_eff) - float(k_rear) * float(e_rear_eff) + float(ff)
+        adaptive_mag = max(0.0, abs(float(e_rear_eff)) - float(err_deadband_s))
+        adaptive_scale = min(float(adaptive_gain_cap), 1.0 + float(adaptive_gain_slope) * float(adaptive_mag))
+        k_rear_eff = float(k_rear) * float(adaptive_scale)
+        v_des = float(v_anchor) + float(k_front) * float(e_front_eff) - float(k_rear_eff) * float(e_rear_eff) + float(ff)
 
         # Light smoothing to reduce jitter (by vehicle id).
         if veh_id in prev_by_id:
@@ -1192,8 +1197,14 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
             "v_rate_hi": float(v_rate_hi),
             "v_min_cmd": float(v_min_cmd),
             "v_max_cmd": float(v_max_cmd),
+            "e_front": float(e_front),
+            "e_rear": float(e_rear),
             "e_front_eff": float(e_front_eff),
             "e_rear_eff": float(e_rear_eff),
+            "k_front": float(k_front),
+            "k_rear": float(k_rear),
+            "k_rear_eff": float(k_rear_eff),
+            "adaptive_scale": float(adaptive_scale),
             "balanced": bool(balanced),
         }
 
@@ -1564,6 +1575,11 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
             trig_h_rear = float(h_rear) if h_rear is not None else 0.0
             trig_err = float(err)
 
+        apply_pre_stop_hold = bool(
+            latched and not seen_arrival and float(dist_m) < float(TRIGGER_DIST_M) + 1e-6
+        )
+        extra_dwell[i] = float(planned_extra) if apply_pre_stop_hold else 0.0
+
         stop_state[veh_id] = {
             "latched": bool(latched),
             "planned_total_dwell_s": float(planned_total) if latched else 0.0,
@@ -1576,6 +1592,7 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
             "dist_to_stop_m": float(dist_m),
             "is_approaching": bool(is_approaching),
             "seen_arrival": bool(seen_arrival),
+            "apply_pre_stop_hold": bool(apply_pre_stop_hold),
             "params": {
                 "trigger_dist_m": float(TRIGGER_DIST_M),
                 "arrival_dist_m": float(ARRIVAL_DIST_M),

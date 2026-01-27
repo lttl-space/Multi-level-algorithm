@@ -1681,6 +1681,20 @@ def main():
                         },
                     }
 
+            planned_base_dwell_by_bus: Dict[str, float] = {}
+            if predictive_stop_dwell_enabled:
+                for bus_id, info in planned_stop_dwell.items():
+                    if bus_id in stop_wait_until:
+                        continue
+                    if not isinstance(info, dict):
+                        continue
+                    try:
+                        base_val = float(info.get("base_dwell_s", 0.0) or 0.0)
+                    except Exception:
+                        base_val = 0.0
+                    if base_val > 0.0:
+                        planned_base_dwell_by_bus[str(bus_id)] = float(base_val)
+
             if str(args.control_mode) == "global":
                 # Control horizon distance (meters) used only to translate speed setpoints into ToA for L0.
                 dist_horizon = float(max(30.0, float(args.max_speed) * float(args.control_time)))
@@ -1692,6 +1706,9 @@ def main():
                     if at_stop:
                         dwell_elapsed = float(sim_time) - float(stop_wait_started_at.get(bus_id, sim_time))
                         dwell_elapsed = max(0.0, dwell_elapsed)
+                    planned_base_dwell = 0.0
+                    if predictive_stop_dwell_enabled and not at_stop:
+                        planned_base_dwell = float(planned_base_dwell_by_bus.get(str(bus_id), 0.0))
 
                     accel_val = None
                     try:
@@ -1771,7 +1788,9 @@ def main():
                             front_rel_speed=front_rel_speed,
                             global_distance=float(bus_distances.get(bus_id, 0.0)),
                             pending_stop_duration=(
-                                max(0.0, float(stop_wait_until.get(bus_id, sim_time)) - float(sim_time)) if at_stop else 0.0
+                                max(0.0, float(stop_wait_until.get(bus_id, sim_time)) - float(sim_time))
+                                if at_stop
+                                else float(planned_base_dwell)
                             ),
                             next_tl_id=next_tl_id,
                             next_tl_index=next_tl_index,
