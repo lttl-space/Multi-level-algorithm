@@ -1,0 +1,6 @@
+# Core simulation dependencies
+numpy>=1.20.0
+matplotlib>=3.3.0
+eclipse-sumo>=1.18.0
+
+

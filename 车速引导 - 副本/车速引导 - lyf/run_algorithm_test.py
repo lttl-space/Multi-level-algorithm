@@ -499,7 +499,7 @@ def main():
     parser.add_argument("--libsumo", action="store_true", default=False, help="Use libsumo backend (faster, no-gui).")
     parser.add_argument("--traci", action="store_true", default=False, help="Use standard TraCI backend (network socket).")
     parser.add_argument("--step-length", type=float, default=0.1, help="SUMO simulation step length (s).")
-    parser.add_argument("--expected-headway", type=float, default=60.0, help="Expected headway (s).")
+    parser.add_argument("--expected-headway", type=float, default=100.0, help="Expected headway (s).")
     parser.add_argument("--min-speed", type=float, default=2.78, help="Min guided speed (m/s). Default: 2.78 m/s = 10 km/h.")
     parser.add_argument("--max-speed", type=float, default=5.56, help="Max guided speed (m/s). Default: 5.56 m/s = 20 km/h.")
     parser.add_argument(
