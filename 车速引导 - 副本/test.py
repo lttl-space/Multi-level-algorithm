@@ -1,19 +1,25 @@
 import json
+import time
+from datetime import datetime
 from kafka import KafkaConsumer, KafkaProducer
 
-# 基础配置信息 [cite: 530]
+# Kafka 服务器配置 [cite: 530]
 KAFKA_BOOTSTRAP_SERVERS = '1.202.169.148:19092'
 
 class IVCPS_Linker:
     def __init__(self):
-        # 初始化生产者：用于“给”指令 
+        # 1. 每次启动生成唯一的文件名（例如：data_20260128_160530.jsonl）
+        timestamp_str = datetime.now().strftime('%Y%m%d_%H%M%S')
+        self.filename = f"ivcps_log_{timestamp_str}.jsonl"
+        print(f"系统启动。本次运行数据将实时保存至: {self.filename}")
+
+        # 初始化生产者：用于发送信号微调指令 [cite: 561, 563]
         self.producer = KafkaProducer(
             bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
             value_serializer=lambda v: json.dumps(v).encode('utf-8')
         )
         
-        # 初始化消费者：用于“获取”数据 [cite: 536, 546]
-        # 订阅车辆轨迹和信号灯实时状态两个主题
+        # 初始化消费者：订阅车流和信号机数据 [cite: 536, 546]
         self.consumer = KafkaConsumer(
             'gq_participants_data', 
             'gq_signal_realtime_status',
@@ -22,51 +28,69 @@ class IVCPS_Linker:
             value_deserializer=lambda m: json.loads(m.decode('utf-8'))
         )
 
+    def _write_to_log(self, topic, data):
+        """内部函数：将单条消息存入 jsonl 文件"""
+        log_entry = {
+            "local_save_time": datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f'),
+            "topic": topic,
+            "data": data
+        }
+        with open(self.filename, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(log_entry, ensure_ascii=False) + '\n')
+
     def get_latest_data(self):
         """
-        获取（监听）来自 IP 的最新数据
+        获取数据并自动存盘
         """
-        print("正在实时获取数据...")
         for message in self.consumer:
             topic = message.topic
             data = message.value
             
+            # 2. 核心逻辑：无论是什么数据，先存入 jsonl 文件
+            self._write_to_log(topic, data)
+            
             if topic == 'gq_participants_data':
-                # 处理车辆轨迹数据 [cite: 538, 542]
-                print(f"收到车辆数据: {data.get('participantTrajectories')}")
+                # 包含 id, longitude, latitude, speed 等车辆信息 [cite: 542]
+                print(f"已记录车辆轨迹 [ID: {data.get('id')}]")
                 return topic, data
             
             elif topic == 'gq_signal_realtime_status':
-                # 处理信号灯状态数据 [cite: 548]
-                print(f"收到信号灯状态: {data.get('trafficSignalId')} 绿灯剩余: {data.get('greenRemainTime')}s")
+                # 包含 trafficSignalId, greenRemainTime 等信号状态 [cite: 548]
+                print(f"已记录信号状态 [路口: {data.get('trafficSignalId')}]")
                 return topic, data
 
     def send_signal_control(self, intersection_id, traffic_light_id, control_time):
         """
-        给（发送）控制指令到 IP 
-        :param intersection_id: 路口ID (如 'c1')
-        :param traffic_light_id: 相位ID
-        :param control_time: 调整时长（正为延长，负为缩短）
+        发送并记录控制指令 [cite: 559, 563]
         """
         payload = {
-            "timestamp": 1700000000000, # 需根据实际情况生成当前毫秒时间戳 
-            "msgCnt": 1,
-            "intersectionId": str(intersection_id),
-            "trafficLightId": int(traffic_light_id),
-            "controlTime": int(control_time)
+            "timestamp": int(time.time() * 1000), # 协议要求的13位毫秒时间戳 [cite: 563]
+            "msgCnt": int(time.time()),           # 消息编号 [cite: 563]
+            "intersectionId": str(intersection_id), # 路口id [cite: 563]
+            "trafficLightId": int(traffic_light_id), # 相位ID [cite: 563]
+            "controlTime": int(control_time)         # 调整时长 (秒) [cite: 563]
         }
         
-        # 发送到控制协议对应的 topic 
+        # 记录已发出的控制指令
+        self._write_to_log('sent_control_commands', payload)
+        
+        # 通过 Kafka 下发至信号机 [cite: 561]
         self.producer.send('gq_signal_control_data', value=payload)
         self.producer.flush()
-        print(f"控制指令已下发至路口 {intersection_id}, 调整时长: {control_time}s")
+        print(f"指令已下发并存档: 调整路口 {intersection_id} 时长 {control_time}s")
 
 # --- 使用示例 ---
 if __name__ == "__main__":
     linker = IVCPS_Linker()
     
-    # 示例 1: 获取一次数据
-    topic, current_data = linker.get_latest_data()
+    # 示例运行逻辑：循环监听并存盘
+    print("开始实时数据采集，按 Ctrl+C 停止...")
     
-    # 示例 2: 发送一次信号灯控制指令（延长5秒） 
-    linker.send_signal_control(intersection_id='c1', traffic_light_id=1, control_time=5)
+    try:
+        while True:
+            # 每次循环都会自动把新拿到的数据写入文件
+            linker.get_latest_data()
+
+            send_signal_control(self, intersection_id, traffic_light_id, control_time)
+    except KeyboardInterrupt:
+        print(f"采集停止。请查看文件: {linker.filename}")

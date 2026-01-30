@@ -4,7 +4,7 @@
   "a_min": -2.0,
   "a_max": 1.5,
   "jerk_max": 1.0,
-  "H_target": 15.0,
+  "H_target": 85.0,
   "h_min": 5.0,
   "delta_t_max": 10.0,
   "horizon_cycles": 3,
@@ -17,4 +17,3 @@
   "route_length": 3000.0,
   "v_cruise": 8.33
 }
-

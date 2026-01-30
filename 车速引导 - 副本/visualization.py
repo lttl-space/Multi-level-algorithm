@@ -884,19 +884,25 @@ def plot_algo_input_details(snapshots: List[dict], output_path: str) -> None:
     print(f"[Visualization] 输入详情图已保存到 {output_path}")
 
 
-def plot_algo_tl_actions(snapshots: List[dict], output_path: str) -> None:
-    """基于 algo_io.jsonl 可视化：实际发生的信号灯控制动作。"""
+def plot_algo_tl_actions(snapshots: List[dict], output_path: str, benefit_window_s: float = 30.0) -> None:
+    """基于 algo_io.jsonl 可视化：信号灯控制动作与绿波收益。"""
     if not snapshots:
         print("[Visualization] algo_io 快照为空，跳过信号灯控制动作图")
         return
 
     actions: List[dict] = []
+    pass_events: List[dict] = []
     for snap in snapshots:
         tl_actions = snap.get("tl_actions")
         if isinstance(tl_actions, list):
             for act in tl_actions:
                 if isinstance(act, dict):
                     actions.append(act)
+        tl_pass = snap.get("tl_pass_events")
+        if isinstance(tl_pass, list):
+            for ev in tl_pass:
+                if isinstance(ev, dict):
+                    pass_events.append(ev)
 
     if not actions:
         print("[Visualization] 未检测到信号灯控制动作（tl_actions为空），跳过控制动作图")
@@ -914,6 +920,7 @@ def plot_algo_tl_actions(snapshots: List[dict], output_path: str) -> None:
     top_tls = [k for k, _v in sorted(by_tl.items(), key=lambda x: x[1], reverse=True)[:12]]
 
     filtered = [a for a in actions if str(a.get("tl_id", "")) in top_tls]
+    filtered_pass = [p for p in pass_events if str(p.get("tl_id", "")) in top_tls]
 
     # Map hierarchical actions to labels/colors.
     action_map = {
@@ -921,24 +928,31 @@ def plot_algo_tl_actions(snapshots: List[dict], output_path: str) -> None:
         "GREEN_CALLBACK": ("GREEN_CALLBACK", "#16a085"),
     }
 
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(14, 7.5), sharex=True, gridspec_kw={"height_ratios": [2, 1]})
+    fig, axes = plt.subplots(3, 1, figsize=(14, 10.0), sharex=True, gridspec_kw={"height_ratios": [2, 1.3, 1.2]})
+    ax1, ax2, ax3 = axes
 
     # Panel 1: timeline by TLS
     tl_to_y = {tl_id: idx for idx, tl_id in enumerate(top_tls)}
     for action, (label, color) in action_map.items():
         xs = []
         ys = []
+        sizes = []
         for act in filtered:
             if str(act.get("action", "")).upper() != action:
                 continue
             t = _safe_float(act.get("time"))
             tl_id = str(act.get("tl_id", ""))
+            delta = _safe_float(act.get("delta_t"))
             if t is None or tl_id not in tl_to_y:
                 continue
             xs.append(t)
             ys.append(tl_to_y[tl_id])
+            if delta is None:
+                sizes.append(18)
+            else:
+                sizes.append(max(12, min(80, 14 + 4 * abs(float(delta)))))
         if xs:
-            ax1.scatter(xs, ys, s=18, alpha=0.85, color=color, label=label)
+            ax1.scatter(xs, ys, s=sizes, alpha=0.85, color=color, label=label)
 
     ax1.set_yticks(list(range(len(top_tls))))
     ax1.set_yticklabels(top_tls, fontsize=9)
@@ -946,29 +960,141 @@ def plot_algo_tl_actions(snapshots: List[dict], output_path: str) -> None:
     ax1.grid(True, alpha=0.25)
     ax1.legend(loc="upper right", ncol=2, fontsize=9)
 
-    # Panel 2: duration delta (new_duration - remaining_before)
-    for action, (label, color) in action_map.items():
-        xs = []
-        ys = []
-        for act in filtered:
-            if str(act.get("action", "")).upper() != action:
-                continue
-            t = _safe_float(act.get("time"))
-            remaining = _safe_float(act.get("remaining_before"))
-            new_duration = _safe_float(act.get("new_duration"))
-            if t is None or remaining is None or new_duration is None:
-                continue
-            xs.append(t)
-            ys.append(new_duration - remaining)
-        if xs:
-            ax2.scatter(xs, ys, s=16, alpha=0.8, color=color, label=label)
+    # Panel 2: action-level benefit (green pass rate within window)
+    if not filtered_pass:
+        ax2.text(
+            0.5,
+            0.5,
+            "无 tl_pass_events 数据（请重新运行仿真生成）",
+            transform=ax2.transAxes,
+            ha="center",
+            va="center",
+            fontsize=11,
+            color="#7f8c8d",
+        )
+        ax2.set_axis_off()
+        ax3.text(
+            0.5,
+            0.5,
+            "无 tl_pass_events 数据（无法评估绿波收益）",
+            transform=ax3.transAxes,
+            ha="center",
+            va="center",
+            fontsize=11,
+            color="#7f8c8d",
+        )
+        ax3.set_axis_off()
+        fig.suptitle("算法IO诊断：信号灯控制动作 + 绿波收益", fontsize=14)
+        plt.tight_layout(rect=[0, 0, 1, 0.95])
+        plt.savefig(output_path, dpi=150, bbox_inches="tight")
+        plt.close()
+        print(f"[Visualization] 信号灯控制动作图已保存到 {output_path}")
+        return
+    benefit_records: List[dict] = []
+    windows_by_tl: Dict[str, List[Tuple[float, float]]] = {k: [] for k in top_tls}
+    for act in filtered:
+        tl_id = str(act.get("tl_id", ""))
+        t0 = _safe_float(act.get("time"))
+        if t0 is None or tl_id not in windows_by_tl:
+            continue
+        windows_by_tl[tl_id].append((float(t0), float(t0) + float(benefit_window_s)))
 
-    ax2.axhline(y=0.0, color="gray", linestyle="--", linewidth=1, alpha=0.6)
-    ax2.set_xlabel("仿真时间 (秒)", fontsize=12)
-    ax2.set_ylabel("相位时长改变量 (s)", fontsize=11)
+        # Compute green rate in window
+        evs = [
+            e for e in filtered_pass
+            if str(e.get("tl_id", "")) == tl_id
+            and (_safe_float(e.get("time")) is not None)
+            and float(t0) < float(e.get("time")) <= float(t0) + float(benefit_window_s)
+        ]
+        if evs:
+            green = sum(1 for e in evs if bool(e.get("was_green")))
+            rate = float(green) / float(len(evs))
+        else:
+            rate = None
+        benefit_records.append(
+            {
+                "time": float(t0),
+                "tl_id": tl_id,
+                "rate": rate,
+                "count": len(evs),
+            }
+        )
+
+    # Plot benefit scatter
+    cmap = plt.get_cmap("RdYlGn")
+    for rec in benefit_records:
+        t = rec["time"]
+        tl_id = rec["tl_id"]
+        rate = rec["rate"]
+        if tl_id not in tl_to_y:
+            continue
+        if rate is None:
+            ax2.scatter([t], [tl_to_y[tl_id]], s=26, facecolors="none", edgecolors="#7f8c8d", label=None)
+        else:
+            ax2.scatter([t], [tl_to_y[tl_id]], s=28, c=[rate], cmap=cmap, vmin=0.0, vmax=1.0)
+
+    ax2.set_yticks(list(range(len(top_tls))))
+    ax2.set_yticklabels(top_tls, fontsize=9)
+    ax2.set_ylabel("TLS ID（Top）", fontsize=11)
+    ax2.set_title(f"调整后 {benefit_window_s:.0f}s 内绿灯通过率（越绿越好）", fontsize=11)
     ax2.grid(True, alpha=0.25)
 
-    fig.suptitle("算法IO诊断：信号灯控制动作（实际setPhaseDuration）", fontsize=14)
+    # Colorbar for benefit
+    sm = plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(vmin=0.0, vmax=1.0))
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax2, orientation="vertical", fraction=0.02, pad=0.01)
+    cbar.set_label("Green Pass Rate", fontsize=9)
+
+    # Panel 3: summary bar (overall vs post-action green rate)
+    overall_stats: Dict[str, Tuple[int, int]] = {k: (0, 0) for k in top_tls}
+    for ev in filtered_pass:
+        tl_id = str(ev.get("tl_id", ""))
+        if tl_id not in overall_stats:
+            continue
+        total, green = overall_stats[tl_id]
+        total += 1
+        if bool(ev.get("was_green")):
+            green += 1
+        overall_stats[tl_id] = (total, green)
+
+    post_stats: Dict[str, Tuple[int, int]] = {k: (0, 0) for k in top_tls}
+    for ev in filtered_pass:
+        tl_id = str(ev.get("tl_id", ""))
+        if tl_id not in windows_by_tl:
+            continue
+        t = _safe_float(ev.get("time"))
+        if t is None:
+            continue
+        in_window = any(float(a) < float(t) <= float(b) for a, b in windows_by_tl.get(tl_id, []))
+        if not in_window:
+            continue
+        total, green = post_stats[tl_id]
+        total += 1
+        if bool(ev.get("was_green")):
+            green += 1
+        post_stats[tl_id] = (total, green)
+
+    x = list(range(len(top_tls)))
+    overall_rate = []
+    post_rate = []
+    for tl_id in top_tls:
+        t_all, g_all = overall_stats.get(tl_id, (0, 0))
+        t_post, g_post = post_stats.get(tl_id, (0, 0))
+        overall_rate.append(float(g_all) / float(t_all) if t_all > 0 else 0.0)
+        post_rate.append(float(g_post) / float(t_post) if t_post > 0 else 0.0)
+
+    width = 0.35
+    ax3.bar([i - width / 2 for i in x], overall_rate, width=width, color="#95a5a6", label="总体绿灯率")
+    ax3.bar([i + width / 2 for i in x], post_rate, width=width, color="#2ecc71", label="调整后绿灯率")
+    ax3.set_ylim(0.0, 1.05)
+    ax3.set_xticks(x)
+    ax3.set_xticklabels(top_tls, fontsize=9, rotation=0)
+    ax3.set_ylabel("绿灯率", fontsize=11)
+    ax3.set_title("信号灯调整对绿波的影响（总体 vs 调整后窗口）", fontsize=11)
+    ax3.grid(True, axis="y", alpha=0.25)
+    ax3.legend(loc="upper right", ncol=2, fontsize=9)
+
+    fig.suptitle("算法IO诊断：信号灯控制动作 + 绿波收益", fontsize=14)
     plt.tight_layout(rect=[0, 0, 1, 0.95])
     plt.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close()

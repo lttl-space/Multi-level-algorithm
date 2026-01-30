@@ -117,13 +117,8 @@ def l0_decide_vehicle(
     if jerk_clamped:
         exec_mode = "JERK_CLAMP" if exec_mode == "NORMAL" else exec_mode
 
-    # Following safety clamp: if too close, enforce the strongest decel (a_min).
+    # Following safety clamp removed by request (no front-gap constraint).
     safety_clamped = False
-    if vehicle.front_gap is not None and float(vehicle.front_gap) < float(cfg.safety_gap_min):
-        safety_clamped = True
-        v_cmd = _clip(v0 + float(cfg.a_min) * dt, 0.0, v_cmd)
-        exec_mode = "SAFETY_CLAMP"
-        a_cmd = (v_cmd - v0) / dt
 
     plan = VehiclePlan(
         veh_id=str(vehicle.veh_id),

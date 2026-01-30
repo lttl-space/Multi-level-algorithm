@@ -37,6 +37,7 @@ from hierarchical_controller.models import SignalState as HierSignalState
 from hierarchical_controller.models import Snapshot as HierSnapshot
 from hierarchical_controller.models import VehicleState as HierVehicleState
 
+NON_CONTROLLABLE_TLS = {"J21"}
 
 @dataclass(frozen=True)
 class BusStopDef:
@@ -499,7 +500,7 @@ def main():
     parser.add_argument("--libsumo", action="store_true", default=False, help="Use libsumo backend (faster, no-gui).")
     parser.add_argument("--traci", action="store_true", default=False, help="Use standard TraCI backend (network socket).")
     parser.add_argument("--step-length", type=float, default=0.1, help="SUMO simulation step length (s).")
-    parser.add_argument("--expected-headway", type=float, default=60.0, help="Expected headway (s).")
+    parser.add_argument("--expected-headway", type=float, default=120.0, help="Expected headway (s).")
     parser.add_argument("--min-speed", type=float, default=2.78, help="Min guided speed (m/s). Default: 2.78 m/s = 10 km/h.")
     parser.add_argument("--max-speed", type=float, default=5.56, help="Max guided speed (m/s). Default: 5.56 m/s = 20 km/h.")
     parser.add_argument(
@@ -1325,6 +1326,16 @@ def main():
                         collector.record_traffic_light_pass(
                             bus_id, prev_id, sim_time, was_green, wait_time=wait_time, had_stop=had_stop
                         )
+                        tl_pass_events.append(
+                            {
+                                "time": float(sim_time),
+                                "bus_id": str(bus_id),
+                                "tl_id": str(prev_id),
+                                "was_green": bool(was_green),
+                                "wait_time": float(wait_time),
+                                "had_stop": bool(had_stop),
+                            }
+                        )
 
                 last_tls_seen[bus_id] = current_tls
 
@@ -1516,6 +1527,7 @@ def main():
                 break
 
             # Algorithm step: compute + apply max speed for all active buses
+            tl_pass_events: List[Dict[str, object]] = []
             ordered_buses, bus_distances = _sort_buses_tail_to_head(active_buses, collector, route_length)
             road_info_list, speed_list, tl_info_list, tl_id_list = extractor.get_algorithm_input(ordered_buses)
 
@@ -1895,6 +1907,8 @@ def main():
                             buses_by_tl_global[str(tl_id)].append((str(bus_id), int(tl_index), float(tl_dist)))
 
                         for tl_id, items in buses_by_tl_global.items():
+                            if str(tl_id) in NON_CONTROLLABLE_TLS:
+                                continue
                             if not items:
                                 continue
                             idx_set = {int(x[1]) for x in items}
@@ -2536,6 +2550,7 @@ def main():
                 "global_spacetime_gaps": dict(global_headways_map_true) if global_headways_map_true else None,
                 "hier_signal_plan_by_tl": hier_signal_plan_by_tl,
                 "buses": snapshot_buses,
+                "tl_pass_events": tl_pass_events,
             }
 
             # Apply traffic light control (one TLS => one action per tick)
@@ -2559,6 +2574,8 @@ def main():
                         tl_candidates[tl_id] = (float(tl_dist), str(tl_action), float(tl_delta), str(bus_id), int(tl_index))
 
                 for tl_id, (_dist, tl_action, tl_delta, chosen_bus_id, tl_index) in tl_candidates.items():
+                    if str(tl_id) in NON_CONTROLLABLE_TLS:
+                        continue
                     last_t = tl_last_control_time.get(tl_id, -1e9)
                     if sim_time - float(last_t) < float(args.tl_control_min_interval):
                         continue

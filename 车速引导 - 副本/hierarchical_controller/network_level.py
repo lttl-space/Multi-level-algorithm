@@ -14,7 +14,7 @@ The solver is intentionally explainable:
 
 from dataclasses import dataclass
 from itertools import product
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
@@ -34,6 +34,7 @@ from .models import (
 )
 
 _EPS = 1e-6
+NON_CONTROLLABLE_TLS: Set[str] = {"J21"}
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,12 @@ def _sample_times(start: float, end: float, n: int) -> List[float]:
         return [float(start)]
     xs = np.linspace(float(start), float(end), int(n))
     return [float(x) for x in xs]
+
+
+def _is_tl_controllable(tl_id: Optional[str]) -> bool:
+    if tl_id is None:
+        return True
+    return str(tl_id) not in NON_CONTROLLABLE_TLS
 
 
 def _compute_min_dwell(vehicle: VehicleState, target_toa: float, cfg: ControllerConfig, t_now: float) -> float:
@@ -129,7 +136,9 @@ def l2_decide(snapshot: Snapshot, candidates: List[VehicleCandidates], ctx: L2Co
     diag_cand_combos_dt_feasible = 0
     diag_toa_samples_total = 0
 
-    for action in ACTIONS:
+    signal_controllable = _is_tl_controllable(getattr(ctx, "intersection_id", None))
+    allowed_actions = ACTIONS if signal_controllable else ["KEEP"]
+    for action in allowed_actions:
         per_vehicle_cands: List[List[L1Candidate]] = []
         for idx in range(n):
             vc = cand_by_idx.get(idx)
@@ -530,6 +539,8 @@ def l2_decide(snapshot: Snapshot, candidates: List[VehicleCandidates], ctx: L2Co
         )
 
     plan = best[1]
+    if not signal_controllable:
+        best_notes.append(f"Signal control disabled for {getattr(ctx, 'intersection_id', '')}")
     # Finalize diagnostics counters for the selected plan.
     plan.objective_breakdown = dict(plan.objective_breakdown)
     plan.objective_breakdown.update(
@@ -558,32 +569,6 @@ def l2_decide(snapshot: Snapshot, candidates: List[VehicleCandidates], ctx: L2Co
 
 def plan_network(snapshot: Snapshot, candidates: List[VehicleCandidates], prev_plan: Optional[Plan], spacetime_gaps: Optional[List[float]] = None) -> Plan:
     """Public entry: run L2 given L1 candidates and optional previous plan."""
-    # Data Governance Check
-    if snapshot.signal.confidence < 0.5:
-        # degraded mode: return KEEP + Cruising
-        notes = ["Confidence low (<0.5); Degraded to simple cruising."]
-        return Plan(
-            t_now=snapshot.t_now,
-            intersection_id=str(snapshot.intersection_id),
-            signal_action=SignalAction(action="KEEP", delta_t=0.0, cost=0.0),
-            per_vehicle=[
-                VehiclePlan(
-                    veh_id=str(v.veh_id),
-                    target_toa=snapshot.t_now + float(v.dist_to_stopline) / max(1.0, float(snapshot.config.v_max)), # simple heuristic
-                    target_speed=float(snapshot.config.v_max),
-                    target_accel=0.0,
-                    extra_dwell_cmd=0.0,
-                    exec_speed_cmd=float(snapshot.config.v_max), # let L0 clamp
-                    exec_mode="DEGRADED",
-                )
-                for v in snapshot.vehicles
-            ],
-            predicted_headways=[],
-            objective_breakdown={"degraded": 1.0},
-            infeasible_flag=False,
-            notes=notes,
-        )
-
     ctx = l2_perceive(snapshot, prev_plan)
     return l2_decide(snapshot, candidates, ctx, spacetime_gaps=spacetime_gaps)
 
@@ -1307,6 +1292,8 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
             remaining = float(getattr(veh, "next_tl_remaining", 0.0) or 0.0)
 
         sig_dbg.update({"tl_id": str(tl_id) if tl_id else None, "tl_dist": float(tl_dist) if tl_dist is not None else None})
+        tl_controllable = _is_tl_controllable(tl_id)
+        sig_dbg.update({"tl_controllable": bool(tl_controllable)})
         sig_dbg.update({"conn_state": str(conn_state), "remaining_to_switch": float(remaining)})
 
         if tl_id and tl_dist is not None and segs and not bool(veh.at_stop):
@@ -1463,7 +1450,7 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
                             }
                         )
 
-            if (not arrive_in_green) and (not is_early) and float(cfg.delta_t_max) > 1e-6:
+            if (not arrive_in_green) and (not is_early) and float(cfg.delta_t_max) > 1e-6 and bool(tl_controllable):
                 try:
                     t_min_rel, t_max_rel = reachable_time_bounds(
                         dist=float(dist_tls),

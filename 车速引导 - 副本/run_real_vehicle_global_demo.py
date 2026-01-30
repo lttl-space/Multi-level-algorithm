@@ -3,7 +3,9 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import json
+import os
 import time
+from datetime import datetime
 from typing import Any, Dict, Optional
 
 from hierarchical_controller import HierarchicalController
@@ -111,13 +113,26 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Offline demo: real-vehicle JSON -> Snapshot -> global plan.")
     parser.add_argument("--config", required=True, help="Path to controller_config.json.")
     parser.add_argument("--input", required=True, help="Path to control_frame_input.json.")
-    parser.add_argument("--out-plan", default="plan_internal.json", help="Output path for internal Plan JSON.")
+    parser.add_argument(
+        "--out-dir",
+        default="results/real_vehicle_demo",
+        help="Base output directory (default: results/real_vehicle_demo/<timestamp>/).",
+    )
+    parser.add_argument("--out-plan", default="", help="Output path for internal Plan JSON (default: <out-dir>/plan_internal.json).")
     parser.add_argument(
         "--out-control-frame",
-        default="control_frame_output.json",
-        help="Output path for mapped control_frame_output.json.",
+        default="",
+        help="Output path for mapped control_frame_output.json (default: <out-dir>/control_frame_output.json).",
     )
     args = parser.parse_args()
+
+    timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = os.path.join(str(args.out_dir), timestamp_str)
+    os.makedirs(run_dir, exist_ok=True)
+    out_plan_path = str(args.out_plan) if args.out_plan else os.path.join(run_dir, "plan_internal.json")
+    out_cf_path = (
+        str(args.out_control_frame) if args.out_control_frame else os.path.join(run_dir, "control_frame_output.json")
+    )
 
     parsed = load_snapshot_from_control_frame(
         control_frame_input_path=str(args.input),
@@ -130,17 +145,17 @@ def main() -> int:
     dt_ms = (time.perf_counter() - t0) * 1000.0
 
     # Dump internal plan (dataclass -> dict)
-    with open(str(args.out_plan), "w", encoding="utf-8") as f:
+    with open(out_plan_path, "w", encoding="utf-8") as f:
         json.dump(asdict(plan), f, indent=2, ensure_ascii=False)
 
     # Dump mapped control-frame output (user protocol)
     out = _plan_to_control_frame_output(frame_id=parsed.meta.frame_id, plan=plan, compute_latency_ms=dt_ms)
-    with open(str(args.out_control_frame), "w", encoding="utf-8") as f:
+    with open(out_cf_path, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2, ensure_ascii=False)
 
     print(
         f"[demo] OK frame_id={parsed.meta.frame_id} vehicles={len(parsed.snapshot.vehicles)} "
-        f"latency_ms={dt_ms:.1f} out_plan={args.out_plan} out_cf={args.out_control_frame}"
+        f"latency_ms={dt_ms:.1f} out_dir={run_dir} out_plan={out_plan_path} out_cf={out_cf_path}"
     )
     return 0
 

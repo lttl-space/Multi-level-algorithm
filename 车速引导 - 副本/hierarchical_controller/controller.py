@@ -118,7 +118,7 @@ class HierarchicalController:
         self._state.prev_plan_by_intersection[str(snapshot.intersection_id)] = plan
         return plan
 
-    def step_fleet(self, snapshot: Snapshot) -> Plan:
+    def step_fleet(self, snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> Plan:
         """Run one global (fleet-level) control tick.
 
         This consumes a Snapshot whose vehicles cover the whole fleet (tail->head on the ring).
@@ -128,7 +128,8 @@ class HierarchicalController:
         snapshot.validate()
 
         # Fleet-level planning: global headway equalization on the ring.
-        prev_plan = self._state.prev_plan_by_intersection.get(str(snapshot.intersection_id))
+        if prev_plan is None:
+            prev_plan = self._state.prev_plan_by_intersection.get(str(snapshot.intersection_id))
         plan = plan_fleet_global(snapshot, prev_plan=prev_plan)
 
         # L0: comfort/safety clamps.
