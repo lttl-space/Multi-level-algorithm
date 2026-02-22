@@ -11,6 +11,9 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+# Database Integration (MySQL)
+from hierarchical_controller.database_mysql_example import DatabaseRecorderMySQL
+
 try:
     from kafka import KafkaConsumer, KafkaProducer
 except Exception as exc:  # pragma: no cover - runtime import
@@ -71,7 +74,7 @@ def _auto_plot_metrics(metrics_path: str) -> None:
     if not os.path.exists(metrics_path):
         print(f"[plot] metrics file not found: {metrics_path}")
         return
-    script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "visualize_kafka_metrics.py")
+    script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools", "visualize_kafka_metrics.py")
     if not os.path.exists(script_path):
         print(f"[plot] visualize script not found: {script_path}")
         return
@@ -263,20 +266,20 @@ def main() -> int:
     )
     parser.add_argument(
         "--reference-trajectory",
-        default="bus_trajectory_generated.jsonl",
+        default="config/bus_trajectory_generated.jsonl",
         help="Reference trajectory JSONL for GPS->distance matching.",
     )
 
     parser.add_argument("--config", default="real_vehicle_examples/controller_config.json", help="Path to controller_config.json")
     parser.add_argument("--net", default="", help="SUMO net file for map matching (Optional)")
-    parser.add_argument("--junction-map", default="junction_map.json", help="JSON file mapping signalId->junctionId")
+    parser.add_argument("--junction-map", default="config/junction_map.json", help="JSON file mapping signalId->junctionId")
     parser.add_argument("--record-only", action="store_true", help="Run in data recording mode only (no control logic).")
     parser.add_argument("--station-positions", help="Optional JSON {station_id: global_distance}.")
     parser.add_argument("--out-plan", help="Optional path to dump latest internal plan JSON.")
     parser.add_argument("--out-metrics", help="Optional path to dump metrics report on exit.")
     parser.add_argument("--traffic-light-id", type=int, default=0, help="Signal phase id for control message.")
     parser.add_argument("--fixed-order", default="", help="Comma-separated Vehicle IDs defining fixed platoon order (Tail->Head).")
-    parser.add_argument("--station-config", default="station_config.json", help="Path to station GPS config JSON.")
+    parser.add_argument("--station-config", default="config/station_config.json", help="Path to station GPS config JSON.")
 
     args = parser.parse_args()
 
@@ -563,7 +566,7 @@ def main() -> int:
     import gps
     
     # Load reference trajectory for GPS matching
-    ref_traj_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bus_trajectory_generated.jsonl")
+    ref_traj_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config", "bus_trajectory_generated.jsonl")
     reference_trajectory = gps.load_reference_trajectory(ref_traj_path)
     if not reference_trajectory:
         print(f"[Warning] Failed to load reference trajectory from {ref_traj_path}. GPS matching will be disabled.")
@@ -577,6 +580,25 @@ def main() -> int:
     print(f"系统启动。输出目录: {run_dir}")
     print(f"原始数据保存至: {log_path}")
     print(f"控制指令结果将保存至: {result_log_path}")
+    
+    # Init Database Recorder (MySQL)
+    # WARNING: Please configure your MySQL credentials below
+    print(f"数据库记录启动 (MySQL)")
+    try:
+        recorder = DatabaseRecorderMySQL(
+            host="127.0.0.1",
+            user="root",
+            password="password",  # TODO: Update this
+            database="traffic_control_db"
+        )
+    except Exception as e:
+        print(f"[此错误可忽略如果未配置MySQL] Database connection failed: {e}")
+        # Dummy recorder to prevent crash if not configured
+        class DummyRecorder:
+            def record(self, *args, **kwargs): pass
+            def close(self): pass
+        recorder = DummyRecorder()
+
     print("[kafka] waiting for messages...")
     last_waiting_log_s = 0.0
     prev_plan = None
@@ -590,6 +612,9 @@ def main() -> int:
                     payload = msg.value
                     if _should_log_topic(msg.topic, args.log_include_all):
                         _write_to_log(log_path, msg.topic, payload)
+                        # Record to DB
+                        recorder.record(msg.topic, payload)
+                    
                     if msg.topic == args.topic_participants:
                         latest_participants = payload
                         latest_participants_ts = _get_message_time(payload)
@@ -726,6 +751,7 @@ def main() -> int:
             vehicle_control_msg = _plan_to_vehicle_control_payload(plan)
             # Log output to file
             _write_to_log(result_log_path, args.topic_vehicle_control, vehicle_control_msg)
+            recorder.record(args.topic_vehicle_control, vehicle_control_msg)
             
             producer.send(args.topic_vehicle_control, value=vehicle_control_msg)
             print(f"[{datetime.now().strftime('%H:%M:%S')}] [CMD] Vehicle control commands sent for {len(plan.per_vehicle)} vehicles.")
@@ -734,6 +760,7 @@ def main() -> int:
             control_msg = convert_plan_to_control_data(plan, traffic_light_id=int(args.traffic_light_id))
             # Log output to file
             _write_to_log(result_log_path, args.topic_control, control_msg)
+            recorder.record(args.topic_control, control_msg)
             
             producer.send(args.topic_control, value=control_msg)
             print(f"[{datetime.now().strftime('%H:%M:%S')}] [CMD] Signal control commands sent.")
@@ -756,6 +783,11 @@ def main() -> int:
         try:
             if args.out_metrics:
                 collector.export_to_json(str(args.out_metrics))
+        except Exception:
+            pass
+        try:
+            if 'recorder' in locals():
+                recorder.close()
         except Exception:
             pass
         try:

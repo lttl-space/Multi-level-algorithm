@@ -8,14 +8,17 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Mapping
 
-# Ensure sumolib is available
-if 'SUMO_HOME' in os.environ:
-    tools = os.path.join(os.environ['SUMO_HOME'], 'tools')
-    if tools not in sys.path:
-        sys.path.append(tools)
+# Ensure sumolib is available (Optional)
+try:
+    if 'SUMO_HOME' in os.environ:
+        tools = os.path.join(os.environ['SUMO_HOME'], 'tools')
+        if tools not in sys.path:
+            sys.path.append(tools)
     import sumolib
-else:
-    raise ImportError("SUMO_HOME environment variable is not set. Cannot import sumolib.")
+    SUMO_AVAILABLE = True
+except ImportError:
+    # print("[Info] SUMO_HOME not set or sumolib not found. Running in GPS-only mode.")
+    SUMO_AVAILABLE = False
 
 from .models import ControllerConfig, SignalState, Snapshot, VehicleState, SignalActionType, Plan
 
@@ -279,7 +282,7 @@ class KafkaStateAdapter:
                     lat = float(v_data.get("latitude"))
                     
                     # Map match
-                    if self.net:
+                    if SUMO_AVAILABLE and self.net:
                         (
                             dist_to_stopline,
                             edge_id,
