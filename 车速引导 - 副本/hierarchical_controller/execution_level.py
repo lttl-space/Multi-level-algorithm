@@ -90,6 +90,21 @@ def l0_decide_vehicle(
 
     # Desired acceleration to approach v_ref in one tick.
     v0 = max(0.0, float(vehicle.speed))
+    
+    # --- Virtual Leader Smoothing ---
+    # To reduce headway oscillations and sharp kinematic clamps, we blend the ToA-based 
+    # reference speed with the front vehicle's speed when the gap is moderate.
+    front_gap = vehicle.front_gap
+    if front_gap is not None and vehicle.front_rel_speed is not None:
+        gap = max(0.0, float(front_gap))
+        leader_speed = max(0.0, v0 + float(vehicle.front_rel_speed))
+        influence_dist = 60.0 # Influence starts at 60m
+        if gap < influence_dist:
+            alpha = max(0.0, 1.0 - (gap / influence_dist))
+            # Blend up to 50% towards leader speed depending on proximity
+            v_ref = (1.0 - alpha * 0.5) * v_ref + (alpha * 0.5) * leader_speed
+            v_ref = _clip(v_ref, float(cfg.v_min), float(cfg.v_max))
+
     a_des = (v_ref - v0) / dt
     a_cmd = _clip(a_des, float(cfg.a_min), float(cfg.a_max))
     accel_clamped = bool(abs(a_cmd - a_des) > 1e-9)
@@ -117,8 +132,28 @@ def l0_decide_vehicle(
     if jerk_clamped:
         exec_mode = "JERK_CLAMP" if exec_mode == "NORMAL" else exec_mode
 
-    # Following safety clamp removed by request (no front-gap constraint).
+    # Following safety clamp: if front gap is too small, cap speed conservatively.
     safety_clamped = False
+    front_gap = vehicle.front_gap
+    if front_gap is not None and float(cfg.safety_gap_min) > _EPS:
+        gap = max(0.0, float(front_gap))
+        gap_min = float(cfg.safety_gap_min)
+        if gap < gap_min:
+            # Linear cap by gap ratio.
+            v_cap = float(v_cmd) * max(0.0, gap / gap_min)
+            # If leader speed is available, do not exceed it in short-gap regime.
+            if vehicle.front_rel_speed is not None:
+                leader_speed = max(0.0, float(v0) + float(vehicle.front_rel_speed))
+                v_cap = min(float(v_cap), float(leader_speed))
+            # In critical short-gap region, force additional braking.
+            if gap < 0.5 * gap_min:
+                v_cap = min(float(v_cap), max(0.0, float(v0) - abs(float(cfg.a_min)) * float(dt)))
+
+            if float(v_cap) < float(v_cmd) - 1e-9:
+                safety_clamped = True
+                v_cmd = _clip(float(v_cap), 0.0, float(cfg.v_max))
+                a_cmd = _clip((float(v_cmd) - float(v0)) / float(dt), float(cfg.a_min), float(cfg.a_max))
+                exec_mode = "SAFETY_CLAMP" if exec_mode == "NORMAL" else exec_mode
 
     plan = VehiclePlan(
         veh_id=str(vehicle.veh_id),

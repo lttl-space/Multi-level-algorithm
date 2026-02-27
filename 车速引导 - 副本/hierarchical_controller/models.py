@@ -6,6 +6,14 @@ from typing import Dict, List, Literal, Optional, Tuple
 # Supported actions: KEEP / GREEN_EXTEND / GREEN_CALLBACK (RED_* intentionally omitted).
 SignalActionType = Literal["KEEP", "GREEN_EXTEND", "GREEN_CALLBACK"]
 
+@dataclass
+class DisturbanceEvent:
+    """Represents a random disturbance event (e.g., congestion, roadworks, accidents)."""
+    event_type: str  # e.g., "SPEED_LIMIT", "DELAY"
+    location_start: float  # global distance start
+    location_end: float    # global distance end
+    severity: float        # e.g., max_speed in m/s for SPEED_LIMIT, or delay in seconds for DELAY
+    active: bool = True
 
 @dataclass
 class VehicleState:
@@ -126,7 +134,7 @@ class Snapshot:
     signal: SignalState
     config: ControllerConfig
     global_spacetime_gaps: Optional[Dict[str, float]] = None  # {veh_id: gap_to_front_s}
-
+    events: List[DisturbanceEvent] = field(default_factory=list)  # Random disturbance events
 
     def validate(self) -> None:
         if self.t_now < 0:

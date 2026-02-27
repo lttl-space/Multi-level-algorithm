@@ -11,9 +11,6 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-# Database Integration (MySQL)
-from hierarchical_controller.database_mysql_example import DatabaseRecorderMySQL
-
 try:
     from kafka import KafkaConsumer, KafkaProducer
 except Exception as exc:  # pragma: no cover - runtime import
@@ -101,17 +98,71 @@ def _plan_to_vehicle_control_payload(plan: Any) -> Dict[str, Any]:
         per_vehicle.append(
             {
                 "veh_id": str(getattr(vp, "veh_id")),
+                "target_toa": float(getattr(vp, "target_toa")),
                 "target_speed": float(getattr(vp, "target_speed")),
+                "target_accel": float(getattr(vp, "target_accel")),
                 "extra_dwell_cmd": float(getattr(vp, "extra_dwell_cmd")),
+                "exec_speed_cmd": float(getattr(vp, "exec_speed_cmd")),
+                "exec_mode": str(getattr(vp, "exec_mode")),
             }
         )
     return {
         "topic": "vehicle_control_plans",
         "data": {
+            "schema_version": 2,
+            "generated_at": int(time.time() * 1000),
             "t_now": float(getattr(plan, "t_now")),
             "per_vehicle": per_vehicle,
         },
     }
+
+
+class _NullRecorder:
+    def record(self, *_args, **_kwargs) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+def _init_db_recorder(args: argparse.Namespace, run_dir: str):
+    mode = str(getattr(args, "db_mode", "sqlite") or "sqlite").strip().lower()
+    if mode == "none":
+        print("[db] disabled (--db-mode none)")
+        return _NullRecorder()
+
+    if mode == "mysql":
+        try:
+            from hierarchical_controller.database_mysql_example import DatabaseRecorderMySQL
+
+            recorder = DatabaseRecorderMySQL(
+                host=str(args.mysql_host),
+                user=str(args.mysql_user),
+                password=str(args.mysql_password),
+                database=str(args.mysql_database),
+            )
+            print(
+                f"[db] MySQL enabled: host={args.mysql_host} db={args.mysql_database} user={args.mysql_user}"
+            )
+            return recorder
+        except Exception as e:
+            print(f"[db][warn] MySQL init failed: {e}. Falling back to SQLite.")
+            mode = "sqlite"
+
+    if mode == "sqlite":
+        sqlite_path = str(args.sqlite_path).strip() if str(args.sqlite_path).strip() else os.path.join(run_dir, "kafka_control.db")
+        try:
+            from hierarchical_controller.database import DatabaseRecorder
+
+            recorder = DatabaseRecorder(sqlite_path)
+            print(f"[db] SQLite enabled: {sqlite_path}")
+            return recorder
+        except Exception as e:
+            print(f"[db][warn] SQLite init failed: {e}. DB recording disabled.")
+            return _NullRecorder()
+
+    print(f"[db][warn] Unknown db mode={mode!r}. DB recording disabled.")
+    return _NullRecorder()
 
 
 def _iter_participant_records(payload: Any) -> Iterable[Tuple[Dict[str, Any], Optional[float]]]:
@@ -279,7 +330,20 @@ def main() -> int:
     parser.add_argument("--out-metrics", help="Optional path to dump metrics report on exit.")
     parser.add_argument("--traffic-light-id", type=int, default=0, help="Signal phase id for control message.")
     parser.add_argument("--fixed-order", default="", help="Comma-separated Vehicle IDs defining fixed platoon order (Tail->Head).")
+    parser.add_argument("--vehicle-ids", default="", help="Comma-separated vehicle IDs to include in control.")
+    parser.add_argument("--max-vehicles", type=int, default=10, help="Maximum vehicles allowed in one control snapshot.")
     parser.add_argument("--station-config", default="config/station_config.json", help="Path to station GPS config JSON.")
+    parser.add_argument(
+        "--db-mode",
+        choices=("none", "sqlite", "mysql"),
+        default="sqlite",
+        help="Database recording backend for input/output logs.",
+    )
+    parser.add_argument("--sqlite-path", default="", help="SQLite path (default: <run-dir>/kafka_control.db).")
+    parser.add_argument("--mysql-host", default=os.getenv("MYSQL_HOST", "127.0.0.1"))
+    parser.add_argument("--mysql-user", default=os.getenv("MYSQL_USER", "root"))
+    parser.add_argument("--mysql-password", default=os.getenv("MYSQL_PASSWORD", ""))
+    parser.add_argument("--mysql-database", default=os.getenv("MYSQL_DATABASE", "traffic_control_db"))
 
     args = parser.parse_args()
 
@@ -518,6 +582,9 @@ def main() -> int:
     junction_map = _load_json(str(args.junction_map)) or {}
 
     fixed_order_list = [x.strip() for x in args.fixed_order.split(",") if x.strip()] if args.fixed_order else None
+    explicit_vehicle_ids = [x.strip() for x in args.vehicle_ids.split(",") if x.strip()] if args.vehicle_ids else None
+    if fixed_order_list and explicit_vehicle_ids:
+        print("[warn] --fixed-order and --vehicle-ids are both set; --fixed-order takes precedence.")
     
     station_conf = _load_json(str(args.station_config)) or {}
 
@@ -527,7 +594,7 @@ def main() -> int:
         route_length=float(getattr(cfg, "route_length", 0.0) or 0.0),
         use_negative_dist_as_global=True,
         fixed_vehicle_order=fixed_order_list,
-        order_by_id=True,
+        order_by_id=False,
         station_gps=station_conf,
     )
     adapter = KafkaStateAdapter(cfg, adapter_cfg)
@@ -560,13 +627,16 @@ def main() -> int:
     latest_signal: Optional[Dict[str, Any]] = None
     latest_participants_ts: Optional[float] = None
     latest_signal_ts: Optional[float] = None
+    latest_participants_seq: int = 0
+    last_processed_participants_seq: int = -1
 
     # --- GPS Integration Setup ---
-    import os
     import gps
     
     # Load reference trajectory for GPS matching
-    ref_traj_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config", "bus_trajectory_generated.jsonl")
+    ref_traj_path = str(args.reference_trajectory)
+    if not os.path.isabs(ref_traj_path):
+        ref_traj_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ref_traj_path)
     reference_trajectory = gps.load_reference_trajectory(ref_traj_path)
     if not reference_trajectory:
         print(f"[Warning] Failed to load reference trajectory from {ref_traj_path}. GPS matching will be disabled.")
@@ -581,26 +651,12 @@ def main() -> int:
     print(f"原始数据保存至: {log_path}")
     print(f"控制指令结果将保存至: {result_log_path}")
     
-    # Init Database Recorder (MySQL)
-    # WARNING: Please configure your MySQL credentials below
-    print(f"数据库记录启动 (MySQL)")
-    try:
-        recorder = DatabaseRecorderMySQL(
-            host="127.0.0.1",
-            user="root",
-            password="password",  # TODO: Update this
-            database="traffic_control_db"
-        )
-    except Exception as e:
-        print(f"[此错误可忽略如果未配置MySQL] Database connection failed: {e}")
-        # Dummy recorder to prevent crash if not configured
-        class DummyRecorder:
-            def record(self, *args, **kwargs): pass
-            def close(self): pass
-        recorder = DummyRecorder()
+    # Init database recorder (input/output persistence for Kafka control mode).
+    recorder = _init_db_recorder(args, run_dir)
 
     print("[kafka] waiting for messages...")
     last_waiting_log_s = 0.0
+    last_trim_log_s = 0.0
     prev_plan = None
     try:
 
@@ -618,12 +674,13 @@ def main() -> int:
                     if msg.topic == args.topic_participants:
                         latest_participants = payload
                         latest_participants_ts = _get_message_time(payload)
+                        latest_participants_seq += 1
                         if isinstance(payload, dict):
                             veh_id = payload.get("id") or payload.get("veh_id")
                             if veh_id is not None:
                                 print(f"已记录车辆轨迹 [ID: {veh_id}]")
 
-                    elif msg.topic == args.topic_spat:
+                    elif msg.topic in (args.topic_spat, args.topic_signal):
                         latest_signal = payload
                         latest_signal_ts = _get_message_time(payload)
                         if isinstance(payload, dict):
@@ -632,7 +689,7 @@ def main() -> int:
                             intersections = payload.get("intersections", [])
                             if intersections and isinstance(intersections[0], dict):
                                 iid = intersections[0].get("intersectionId", {}).get("id", "Unknown")
-                            print(f"已记录SPAT信号 [路口: {iid}]")
+                            print(f"已记录信号数据 [topic={msg.topic}, 路口: {iid}]")
 
             if latest_participants is None:
                 now_s = time.time()
@@ -640,30 +697,44 @@ def main() -> int:
                     print(f"[{datetime.now().strftime('%H:%M:%S')}] Waiting for initial vehicle data (topic={args.topic_participants})...")
                     last_waiting_log_s = now_s
                 continue
+
+            # Avoid duplicate control output for the same participant frame.
+            if latest_participants_seq == last_processed_participants_seq:
+                continue
             
             # --- Fallback: Load signal from file if missing from Kafka ---
             if latest_signal is None:
-                # Try simple file read (assuming single line or reuse last valid line)
+                # Try file fallback and always use the latest valid line.
                 if os.path.exists("signal.jsonl"):
                     try:
+                        latest_signal_from_file = None
                         with open("signal.jsonl", "r", encoding="utf-8") as f:
                             for line in f:
+                                line = str(line).strip()
+                                if not line:
+                                    continue
                                 rec = json.loads(line)
                                 if "data" in rec:
-                                    latest_signal = rec["data"]
-                                    # Override timestamp to match vehicle time to avoid skew rejection
-                                    latest_signal["timestamp"] = latest_participants_ts * 1000.0 if latest_participants_ts else time.time() * 1000.0
-                                    latest_signal_ts = latest_participants_ts
-                                    break # Use first line
-                    except Exception as e:
+                                    latest_signal_from_file = rec["data"]
+                        if latest_signal_from_file is not None:
+                            latest_signal = latest_signal_from_file
+                            # Override timestamp to match vehicle time to avoid skew rejection
+                            latest_signal["timestamp"] = (
+                                latest_participants_ts * 1000.0 if latest_participants_ts else time.time() * 1000.0
+                            )
+                            latest_signal_ts = latest_participants_ts
+                    except Exception:
                         pass
                 
                 if latest_signal is None:
-                     now_s = time.time()
-                     if now_s - last_waiting_log_s > 5.0:
-                        print(f"[{datetime.now().strftime('%H:%M:%S')}] Waiting for signal data (Kafka topic={args.topic_spat} or signal.jsonl)...")
+                    now_s = time.time()
+                    if now_s - last_waiting_log_s > 5.0:
+                        print(
+                            f"[{datetime.now().strftime('%H:%M:%S')}] Waiting for signal data "
+                            f"(Kafka topic={args.topic_spat}/{args.topic_signal} or signal.jsonl)..."
+                        )
                         last_waiting_log_s = now_s
-                     continue
+                    continue
 
 
 
@@ -671,10 +742,16 @@ def main() -> int:
                 skew = abs(float(latest_participants_ts) - float(latest_signal_ts))
                 if skew > float(args.max_skew_s):
                     print(f"[WARN] Timestamp skew too large: {skew:.3f}s > {args.max_skew_s}s. Skipping.")
+                    last_processed_participants_seq = latest_participants_seq
                     continue
 
 
-            snapshot = adapter.parse_messages(latest_participants, latest_signal)
+            try:
+                snapshot = adapter.parse_messages(latest_participants, latest_signal)
+            except Exception as e:
+                print(f"[warn] Failed to parse Kafka messages into snapshot: {e}")
+                last_processed_participants_seq = latest_participants_seq
+                continue
 
             # --- GPS / LatLon Integration (Fixed Order, Distance-Based Headway) ---
             raw_veh_map: Dict[str, Any] = {}
@@ -711,8 +788,67 @@ def main() -> int:
                             v.dist_to_stopline = dist_stop
                             v.global_distance = dist_global
 
+            # Optional vehicle filtering before ordering/control.
+            if fixed_order_list:
+                fixed_set = set(str(x) for x in fixed_order_list)
+                snapshot.vehicles = [v for v in snapshot.vehicles if str(v.veh_id) in fixed_set]
+            elif explicit_vehicle_ids:
+                selected_set = set(str(x) for x in explicit_vehicle_ids)
+                snapshot.vehicles = [v for v in snapshot.vehicles if str(v.veh_id) in selected_set]
+
+            if not snapshot.vehicles:
+                print("[warn] No controllable vehicles after filtering; skip current participant frame.")
+                last_processed_participants_seq = latest_participants_seq
+                continue
+
+            max_vehicles = max(1, int(args.max_vehicles))
+            if len(snapshot.vehicles) > max_vehicles:
+                now_s = time.time()
+                if now_s - last_trim_log_s > 5.0:
+                    print(
+                        f"[warn] Vehicle count {len(snapshot.vehicles)} > max {max_vehicles}; trimming to the closest {max_vehicles}."
+                    )
+                    last_trim_log_s = now_s
+                snapshot.vehicles = sorted(
+                    snapshot.vehicles,
+                    key=lambda v: float(getattr(v, "dist_to_stopline", 0.0)),
+                )[:max_vehicles]
+
+            # Rebuild ordering (tail->head) before computing headways and running controller.
+            if fixed_order_list:
+                order_map = {str(vid): idx for idx, vid in enumerate(fixed_order_list)}
+                snapshot.vehicles = sorted(
+                    snapshot.vehicles,
+                    key=lambda v: int(order_map.get(str(v.veh_id), 10**9)),
+                )
+            elif explicit_vehicle_ids:
+                order_map = {str(vid): idx for idx, vid in enumerate(explicit_vehicle_ids)}
+                snapshot.vehicles = sorted(
+                    snapshot.vehicles,
+                    key=lambda v: int(order_map.get(str(v.veh_id), 10**9)),
+                )
+            else:
+                gd_vals = [float(getattr(v, "global_distance", 0.0)) for v in snapshot.vehicles]
+                use_global_dist = bool(gd_vals and (max(gd_vals) - min(gd_vals) > 1.0))
+                if use_global_dist:
+                    snapshot.vehicles = sorted(snapshot.vehicles, key=lambda v: float(getattr(v, "global_distance", 0.0)))
+                else:
+                    snapshot.vehicles = sorted(
+                        snapshot.vehicles,
+                        key=lambda v: float(getattr(v, "dist_to_stopline", 0.0)),
+                        reverse=True,
+                    )
+
             for idx, v in enumerate(snapshot.vehicles):
                 v.order_index = idx
+                if idx < len(snapshot.vehicles) - 1:
+                    v_front = snapshot.vehicles[idx + 1]
+                    gap = float(v.dist_to_stopline) - float(v_front.dist_to_stopline)
+                    v.front_gap = max(0.0, float(gap))
+                    v.front_rel_speed = float(v_front.speed) - float(v.speed)
+                else:
+                    v.front_gap = None
+                    v.front_rel_speed = None
 
             # Use v_nom from cruise speed if available.
             v_nom = float(getattr(cfg, "v_cruise", 0.0) or 0.0)
@@ -742,8 +878,14 @@ def main() -> int:
             snapshot.global_spacetime_gaps = gaps_for_control if gaps_for_control else None
 
             print(f"[{datetime.now().strftime('%H:%M:%S')}] [ALG] Running controller.step_fleet...")
-            plan = controller.step_fleet(snapshot, prev_plan=prev_plan)
+            try:
+                plan = controller.step_fleet(snapshot, prev_plan=prev_plan)
+            except Exception as e:
+                print(f"[warn] Controller step failed: {e}")
+                last_processed_participants_seq = latest_participants_seq
+                continue
             prev_plan = plan  # Update state for next tick
+            last_processed_participants_seq = latest_participants_seq
             # Cost print removed per user request
 
 

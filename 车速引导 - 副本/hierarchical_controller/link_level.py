@@ -5,17 +5,18 @@ from __future__ import annotations
 Given a synchronized Snapshot, generate per-vehicle feasible-domain candidates Fi.
 
 Key outputs:
-  - For each vehicle i, candidates are grouped by action to support the L2 global constraint:
-      "one intersection => one global signal action + delta_t".
+  - For each vehicle i, candidates are grouped by action for L2 optimization.
 """
 
 from dataclasses import dataclass
+from dataclasses import replace
 from typing import Dict, List, Tuple
 
 import numpy as np
 
 from .models import (
     ControllerConfig,
+    DisturbanceEvent,
     L1Candidate,
     SignalActionType,
     SignalState,
@@ -42,6 +43,7 @@ class L1Context:
     config: ControllerConfig
     base_green_windows: List[TimeWindow]
     allowed_actions: Tuple[SignalActionType, ...]
+    events: List[DisturbanceEvent]
 
 
 @dataclass(frozen=True)
@@ -132,7 +134,16 @@ def l1_perceive(snapshot: Snapshot) -> L1Context:
         config=cfg,
         base_green_windows=base,
         allowed_actions=tuple(allowed),
+        events=snapshot.events,
     )
+
+
+def compute_v_ref(dist: float, t_now: float, target_toa: float, dwell_time: float, pending_stop: float) -> float:
+    """Compute the reference cruise speed deducting dwell time."""
+    travel_time = float(target_toa) - float(t_now) - float(dwell_time) - float(pending_stop)
+    if travel_time <= _EPS:
+        return 0.0
+    return max(0.0, float(dist) / travel_time)
 
 
 def _solve_time_for_distance(dist: float, v0: float, a: float) -> float:
@@ -236,11 +247,29 @@ def reachable_time_bounds(
 def l1_predict(vehicle: VehicleState, ctx: L1Context) -> Reachability:
     """L1-Prediction: compute [t_min_abs,t_max_abs] reachability for a vehicle."""
     cfg = ctx.config
+    
+    # Single Vehicle Layer: Event-driven disturbance perception
+    v_max_effective = float(cfg.v_max)
+    t_delay_event = 0.0
+    
+    v_pos = float(getattr(vehicle, "global_distance", 0.0))
+    stopline_pos = v_pos + float(vehicle.dist_to_stopline)
+    
+    for event in ctx.events:
+        if not event.active:
+            continue
+        # Overlap check over the trajectory [v_pos, stopline_pos]
+        if max(v_pos, float(event.location_start)) < min(stopline_pos, float(event.location_end)):
+            if event.event_type == "SPEED_LIMIT":
+                v_max_effective = min(v_max_effective, float(event.severity))
+            elif event.event_type == "DELAY":
+                t_delay_event += float(event.severity)
+
     travel_min, travel_max = reachable_time_bounds(
         dist=float(vehicle.dist_to_stopline),
         v0=float(vehicle.speed),
         v_min=float(cfg.v_min),
-        v_max=float(cfg.v_max),
+        v_max=float(v_max_effective),
         a_min=float(cfg.a_min),
         a_max=float(cfg.a_max),
     )
@@ -249,13 +278,13 @@ def l1_predict(vehicle: VehicleState, ctx: L1Context) -> Reachability:
     if bool(vehicle.at_stop):
         dwell_slack = max(0.0, float(cfg.max_extra_dwell) - float(vehicle.dwell_elapsed))
 
-    t_min_abs = float(ctx.t_now) + float(travel_min) + float(vehicle.pending_stop_duration)
-    t_max_abs = float(ctx.t_now) + float(travel_max) + float(dwell_slack) + float(vehicle.pending_stop_duration)
+    t_min_abs = float(ctx.t_now) + float(travel_min) + float(vehicle.pending_stop_duration) + float(t_delay_event)
+    t_max_abs = float(ctx.t_now) + float(travel_max) + float(dwell_slack) + float(vehicle.pending_stop_duration) + float(t_delay_event)
     return Reachability(
         t_min_abs=t_min_abs,
         t_max_abs=t_max_abs,
-        travel_time_min=float(travel_min),
-        travel_time_max=float(travel_max),
+        travel_time_min=float(travel_min) + float(t_delay_event),
+        travel_time_max=float(travel_max) + float(t_delay_event),
         dwell_slack=float(dwell_slack),
     )
 
@@ -396,7 +425,7 @@ def l1_decide(vehicle: VehicleState, reach: Reachability, ctx: L1Context) -> Veh
                 -float(c.window.width),
             )
         )
-        by_action[action] = candidates
+        by_action[action] = candidates[: int(cfg.top_m)]
 
     return VehicleCandidates(
         veh_id=str(vehicle.veh_id),
@@ -408,11 +437,121 @@ def l1_decide(vehicle: VehicleState, reach: Reachability, ctx: L1Context) -> Veh
     )
 
 
-def build_candidates(snapshot: Snapshot) -> List[VehicleCandidates]:
-    """Public entry: run L1 for all vehicles in the snapshot."""
-    ctx = l1_perceive(snapshot)
+def _infer_cycle_from_segments(segments_abs: List[Tuple[float, float]], fallback_cycle: float) -> float:
+    """Infer signal cycle from absolute green segments; fallback when ambiguous."""
+    if len(segments_abs) >= 2:
+        starts = sorted(float(a) for a, _ in segments_abs)
+        diffs = [starts[i + 1] - starts[i] for i in range(len(starts) - 1) if starts[i + 1] - starts[i] > 1e-3]
+        if diffs:
+            return float(max(1.0, min(diffs)))
+    # Conservative fallback: at least 30s to keep validation and horizon expansion stable.
+    return float(max(30.0, float(fallback_cycle)))
+
+
+def _signal_for_vehicle(snapshot: Snapshot, vehicle: VehicleState) -> SignalState:
+    """Build per-vehicle signal model from vehicle.next_tl_* fields when available."""
+    fallback = snapshot.signal
+    t_now = float(snapshot.t_now)
+
+    segs_raw = getattr(vehicle, "next_tl_green_segments_abs", None) or []
+    segs: List[Tuple[float, float]] = []
+    if isinstance(segs_raw, list):
+        for item in segs_raw:
+            try:
+                a, b = item
+                a_f = float(a)
+                b_f = float(b)
+                if b_f > a_f:
+                    segs.append((a_f, b_f))
+            except Exception:
+                continue
+
+    if segs:
+        latest_end = max(float(b) for _a, b in segs)
+        if float(latest_end) < float(t_now) - max(1.0, float(fallback.cycle)):
+            segs = []
+
+    if segs:
+        segs.sort(key=lambda x: float(x[0]))
+        active = [s for s in segs if float(s[1]) >= float(t_now) - 1e-3]
+        if active:
+            g0, g1 = active[0]
+        else:
+            g0, g1 = segs[0]
+        cycle = _infer_cycle_from_segments(segs, fallback_cycle=float(fallback.cycle))
+        return SignalState(
+            cycle=float(cycle),
+            green_start_abs=float(g0),
+            green_end_abs=float(g1),
+            green_segments_abs=[(float(a), float(b)) for a, b in segs],
+            phase_note=f"per_vehicle:{vehicle.veh_id}",
+            confidence=1.0,
+        )
+
+    # Fallback to coarse one-window reconstruction from current connection state.
+    conn_state = str(getattr(vehicle, "next_tl_conn_state", "") or "")
+    try:
+        remaining = max(0.0, float(getattr(vehicle, "next_tl_remaining", 0.0) or 0.0))
+    except Exception:
+        remaining = 0.0
+    is_green_now = conn_state in ("g", "G")
+    default_green = max(8.0, min(35.0, 0.4 * max(30.0, float(fallback.cycle))))
+    if is_green_now and remaining > 0.0:
+        g_start = float(t_now)
+        g_end = float(t_now) + float(remaining)
+        cycle = max(float(fallback.cycle), float(g_end - g_start) + 10.0)
+        return SignalState(
+            cycle=float(cycle),
+            green_start_abs=float(g_start),
+            green_end_abs=float(g_end),
+            green_segments_abs=[(float(g_start), float(g_end))],
+            phase_note=f"per_vehicle:{vehicle.veh_id}:coarse_green",
+            confidence=0.6,
+        )
+    if (not is_green_now) and remaining > 0.0:
+        g_start = float(t_now) + float(remaining)
+        g_end = float(g_start) + float(default_green)
+        cycle = max(float(fallback.cycle), float(g_end - t_now) + 5.0)
+        return SignalState(
+            cycle=float(cycle),
+            green_start_abs=float(g_start),
+            green_end_abs=float(g_end),
+            green_segments_abs=[(float(g_start), float(g_end))],
+            phase_note=f"per_vehicle:{vehicle.veh_id}:coarse_red",
+            confidence=0.4,
+        )
+
+    return fallback
+
+
+def build_candidates_joint(snapshot: Snapshot) -> List[VehicleCandidates]:
+    """Build L1 candidates without intersection grouping (each vehicle uses its own next-TLS model)."""
     out: List[VehicleCandidates] = []
-    for v in sorted(snapshot.vehicles, key=lambda x: int(x.order_index)):
-        reach = l1_predict(v, ctx)
-        out.append(l1_decide(v, reach, ctx))
+    vehicles_sorted = sorted(snapshot.vehicles, key=lambda x: int(x.order_index))
+    for v in vehicles_sorted:
+        # Singleton snapshot keeps L1 internals unchanged while allowing per-vehicle signal models.
+        v_local = replace(v, order_index=0)
+        signal_local = _signal_for_vehicle(snapshot, v)
+        one = Snapshot(
+            t_now=float(snapshot.t_now),
+            intersection_id=str(snapshot.intersection_id),
+            vehicles=[v_local],
+            signal=signal_local,
+            config=snapshot.config,
+            global_spacetime_gaps=None,
+            events=list(snapshot.events),
+        )
+        ctx = l1_perceive(one)
+        reach = l1_predict(v_local, ctx)
+        vc0 = l1_decide(v_local, reach, ctx)
+        out.append(
+            VehicleCandidates(
+                veh_id=str(v.veh_id),
+                order_index=int(v.order_index),
+                reachable_min_abs=float(vc0.reachable_min_abs),
+                reachable_max_abs=float(vc0.reachable_max_abs),
+                dwell_slack=float(vc0.dwell_slack),
+                by_action=dict(vc0.by_action),
+            )
+        )
     return out

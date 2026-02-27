@@ -2,9 +2,6 @@ from __future__ import annotations
 
 """L2 (Network level): perception -> prediction -> decision.
 
-This layer enforces the *global uniqueness* constraint for the intersection signal action:
-  - One planning step must output exactly one action + one delta_t (seconds).
-
 The solver is intentionally explainable:
   - Enumerate actions.
   - Enumerate per-vehicle L1 candidates (Top-M).
@@ -18,13 +15,13 @@ from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
-from .link_level import ACTIONS, reachable_time_bounds
+from .link_level import ACTIONS, reachable_time_bounds, compute_v_ref
+from .coordination_layer import adapt_weights
 from .models import (
     ControllerConfig,
     L1Candidate,
     Plan,
     SignalAction,
-    SignalActionType,
     Snapshot,
     SpeedRange,
     TimeWindow,
@@ -69,508 +66,25 @@ def _is_tl_controllable(tl_id: Optional[str]) -> bool:
     return str(tl_id) not in NON_CONTROLLABLE_TLS
 
 
-def _compute_min_dwell(vehicle: VehicleState, target_toa: float, cfg: ControllerConfig, t_now: float) -> float:
-    """Choose the minimum extra dwell to avoid v_ref dropping below v_min (only when at_stop).
-
-    If not at_stop, returns 0.
-    """
+def _compute_min_dwell(
+    vehicle: VehicleState,
+    target_toa: float,
+    cfg: ControllerConfig,
+    t_now: float,
+) -> float:
+    """Choose extra dwell for at-stop buses."""
     if not bool(vehicle.at_stop):
         return 0.0
     slack = max(0.0, float(cfg.max_extra_dwell) - float(vehicle.dwell_elapsed))
-    # If arriving too late with dwell=0 would imply v < v_min, hold at stop to keep v_ref=v_min.
     base_t = float(t_now) + float(getattr(vehicle, "pending_stop_duration", 0.0))
+    v_floor = float(cfg.v_min)
+
     dwell_need = max(
         0.0,
-        float(target_toa) - float(base_t) - float(vehicle.dist_to_stopline) / max(float(cfg.v_min), _EPS),
+        float(target_toa) - float(base_t) - float(vehicle.dist_to_stopline) / max(float(v_floor), _EPS),
     )
     return float(min(dwell_need, slack))
 
-
-def _switch_distance(prev_plan: Plan, action: SignalActionType, delta_t: float, toas: List[float], cfg: ControllerConfig) -> float:
-    """A simple, dimensionless distance between two plans."""
-    prev_action = str(prev_plan.signal_action.action)
-    action_change = 0.0 if prev_action == str(action) else 1.0
-    dt_change = abs(float(prev_plan.signal_action.delta_t) - float(delta_t)) / max(float(cfg.delta_t_max), 1.0)
-
-    prev_toas = [vp.target_toa for vp in prev_plan.per_vehicle]
-    if len(prev_toas) != len(toas):
-        toa_change = 1.0
-    else:
-        toa_change = float(np.mean([abs(float(a) - float(b)) for a, b in zip(prev_toas, toas)])) / max(float(cfg.H_target), 1.0)
-
-    return float(action_change + dt_change + toa_change)
-
-
-def l2_decide(snapshot: Snapshot, candidates: List[VehicleCandidates], ctx: L2Context, spacetime_gaps: Optional[List[float]] = None) -> Plan:
-    """Return a Plan with target_toa + extra_dwell decided; execution fields are placeholders."""
-    cfg = ctx.config
-    t_now = float(ctx.t_now)
-
-    vehicles_sorted: List[VehicleState] = sorted(snapshot.vehicles, key=lambda v: int(v.order_index))
-    n = len(vehicles_sorted)
-
-    # Map candidate containers by order_index (tail->head == 0..n-1)
-    cand_by_idx = {int(vc.order_index): vc for vc in candidates}
-
-    # Objective weights (string stability and headway balance)
-    w_align = 1.5
-    w_balance = 2.0
-    w_signal = 0.2
-    w_dwell = 0.02
-    w_switch = max(0.5, float(cfg.switch_penalty))
-    # Execution consistency penalties (reduce accel/jerk clamp)
-    w_exec = 0.4
-    w_jerk = 0.1
-    # For单车场景: 减弱执行一致性惩罚，给速度目标更多自由度
-    if n == 1:
-        w_exec *= 0.2
-        w_jerk *= 0.2
-    hard_penalty = 80.0  # soft-constraint penalty weight
-
-    best: Optional[Tuple[float, Plan]] = None
-    best_notes: List[str] = []
-
-    # Diagnostics: count search complexity for this tick (helps判断“是否有解/是否频繁降级”).
-    diag_actions_considered = 0
-    diag_cand_combos_total = 0
-    diag_cand_combos_dt_feasible = 0
-    diag_toa_samples_total = 0
-
-    signal_controllable = _is_tl_controllable(getattr(ctx, "intersection_id", None))
-    allowed_actions = ACTIONS if signal_controllable else ["KEEP"]
-    for action in allowed_actions:
-        per_vehicle_cands: List[List[L1Candidate]] = []
-        for idx in range(n):
-            vc = cand_by_idx.get(idx)
-            c_list = vc.by_action.get(action, []) if vc else []
-            if not c_list:
-                per_vehicle_cands = []
-                break
-            per_vehicle_cands.append(c_list)
-
-        if not per_vehicle_cands:
-            continue
-        diag_actions_considered += 1
-
-        for cand_combo in product(*per_vehicle_cands):
-            diag_cand_combos_total += 1
-
-            # Choose a *single* delta_t for the whole intersection, consistent with run_algorithm_test.py semantics.
-            if action == "KEEP":
-                delta_t = 0.0
-            elif action == "GREEN_EXTEND":
-                # Extension is monotonic: choose the smallest delta_t that satisfies all vehicles (max of minima).
-                delta_t = max(float(c.delta_t) for c in cand_combo)
-            elif action == "GREEN_CALLBACK":
-                # Callback shifts the green window earlier (non-monotonic). Each candidate defines a feasible
-                # delta_t interval [delta_t, delta_t_hi]. We need an intersection across vehicles.
-                dt_lo = max(float(c.delta_t) for c in cand_combo)
-                dt_hi = min(float(c.delta_t_hi) for c in cand_combo)
-                if dt_lo > dt_hi + 1e-9:
-                    continue
-                delta_t = float(dt_lo)  # minimal shift to satisfy all
-            else:
-                delta_t = 0.0
-
-            if delta_t > float(cfg.delta_t_max) + 1e-9 or delta_t < -1e-9:
-                continue
-            diag_cand_combos_dt_feasible += 1
-
-            # Recompute feasible ToA windows under the chosen global delta_t.
-            effective_windows: List[TimeWindow] = []
-            ok_windows = True
-            for idx, c in enumerate(cand_combo):
-                vc = cand_by_idx.get(idx)
-                if vc is None:
-                    ok_windows = False
-                    break
-                reach_w = TimeWindow(start=float(vc.reachable_min_abs), end=float(vc.reachable_max_abs))
-
-                # Apply action to the candidate's base green window, then intersect with reachability.
-                base_w = c.base_window
-                if action == "KEEP":
-                    adj = base_w
-                elif action == "GREEN_EXTEND":
-                    adj = TimeWindow(start=float(base_w.start), end=float(base_w.end) + float(delta_t))
-                elif action == "GREEN_CALLBACK":
-                    adj = TimeWindow(start=float(base_w.start) - float(delta_t), end=float(base_w.end) - float(delta_t))
-                else:
-                    adj = base_w
-
-                w_start = max(float(adj.start), float(reach_w.start))
-                w_end = min(float(adj.end), float(reach_w.end))
-                if w_end + 1e-9 < w_start:
-                    ok_windows = False
-                    break
-                effective_windows.append(TimeWindow(start=float(w_start), end=float(w_end)))
-
-            if not ok_windows:
-                continue
-
-            time_samples = [
-                _sample_times(w.start, w.end, int(cfg.sample_per_window))
-                for w in effective_windows
-            ]
-            try:
-                sizes = [len(x) for x in time_samples]
-                total = 1
-                for s in sizes:
-                    total *= max(1, int(s))
-                diag_toa_samples_total += int(total)
-            except Exception:
-                pass
-            for T_combo in product(*time_samples):
-                Ts = [float(t) for t in T_combo]  # tail->head
-
-                # Order constraint for positive headways: head arrives first, tail arrives last.
-                # With indices tail->head (0..n-1): enforce T[i] >= T[i+1].
-                order_violation = 0.0
-                for i in range(n - 1):
-                    order_violation += max(0.0, float(Ts[i + 1]) - float(Ts[i]))
-
-                # Headways calculation
-                headways_safety: List[float] = []
-                headways_control: List[float] = []
-                
-                # Pre-calculate delays for relative correction
-                v_ref_h = max(1.0, float(cfg.v_max))
-                nominals = [
-                    t_now
-                    + float(getattr(v, "pending_stop_duration", 0.0))
-                    + float(v.dist_to_stopline) / v_ref_h
-                    for v in vehicles_sorted
-                ]
-                delays = [float(Ts[i]) - float(nominals[i]) for i in range(n)]
-
-                # 1) Internal gaps (rear i -> front i+1).
-                for i in range(n - 1):
-                    # Safety: purely local ToA difference at the stopline.
-                    h_safety = max(0.0, float(Ts[i]) - float(Ts[i + 1]))
-                    headways_safety.append(h_safety)
-
-                    # Control: propagate global spacetime headway by relative delay.
-                    rear_v = vehicles_sorted[i]
-                    h_base = None
-                    if snapshot.global_spacetime_gaps:
-                        h_base = snapshot.global_spacetime_gaps.get(str(rear_v.veh_id))
-                    if h_base is None and spacetime_gaps and len(spacetime_gaps) >= n - 1:
-                        try:
-                            h_base = float(spacetime_gaps[i])
-                        except Exception:
-                            h_base = None
-
-                    if h_base is not None:
-                        h_pred = float(h_base) + float(delays[i]) - float(delays[i + 1])
-                        headways_control.append(max(0.0, float(h_pred)))
-                    else:
-                        # Fallback: use local stopline headway.
-                        headways_control.append(h_safety)
-
-                # 2) Boundary gap for the head vehicle (may be outside this TLS group).
-                # This is crucial for single-vehicle ticks: without it, the objective becomes flat and
-                # the solver may output effectively random speed commands.
-                head_id = str(vehicles_sorted[-1].veh_id)
-                h_external_base = None
-                if snapshot.global_spacetime_gaps:
-                    h_external_base = snapshot.global_spacetime_gaps.get(head_id)
-                if h_external_base is None and spacetime_gaps and len(spacetime_gaps) == n:
-                    try:
-                        h_external_base = float(spacetime_gaps[-1])
-                    except Exception:
-                        h_external_base = None
-                if h_external_base is None and n == 1:
-                    # If headway is not observable yet, prefer "no delay" to avoid destabilizing noise.
-                    h_external_base = float(cfg.H_target)
-                if h_external_base is not None:
-                    # Assume the (unknown) front-vehicle delay is ~0 for this local decision.
-                    headways_control.append(max(0.0, float(h_external_base) + float(delays[-1])))
-                
-                headway_violation = sum(max(0.0, float(cfg.h_min) - h) for h in headways_safety)
-                ring_headway_violation = 0.0
-                # if len(headways_control) == n and n >= 2:
-                #     h_ring = float(headways_control[-1])
-                #     ring_headway_violation = max(0.0, float(cfg.h_min) - h_ring)
-                align = 0.0
-                for h in headways_control:
-                    align += (h - float(cfg.H_target)) ** 2
-                
-                # Balance: penalize difference between adjacent headways
-                balance = 0.0
-                if len(headways_control) > 1:
-                    avg = sum(headways_control) / len(headways_control)
-                    balance = sum((h - avg) ** 2 for h in headways_control)
-                    # Or adjacent: sum((headways[i] - headways[i+1])**2)
-
-
-                dwell_list = [
-                    _compute_min_dwell(vehicles_sorted[i], Ts[i], cfg, t_now) for i in range(n)
-                ]
-                dwell_sum = float(sum(dwell_list))
-
-                # Execution consistency penalty: discourage ToA that requires too much accel/jerk.
-                exec_penalty = 0.0
-                accel_violation_sum = 0.0
-                jerk_violation_sum = 0.0
-                for i, v in enumerate(vehicles_sorted):
-                    base_t = (
-                        float(t_now)
-                        + float(getattr(v, "pending_stop_duration", 0.0))
-                        + float(dwell_list[i])
-                    )
-                    travel = float(Ts[i]) - float(base_t)
-                    if travel <= _EPS:
-                        accel_violation_sum += 1.0
-                        continue
-                    dist = max(0.0, float(v.dist_to_stopline))
-                    v_ref_raw = dist / travel if dist > 0 else 0.0
-                    v_ref = max(float(cfg.v_min), min(float(cfg.v_max), float(v_ref_raw)))
-                    v0 = max(0.0, float(v.speed))
-                    dt = max(float(cfg.time_step), _EPS)
-                    a_req = (v_ref - v0) / dt
-                    if a_req > float(cfg.a_max):
-                        accel_violation_sum += (a_req - float(cfg.a_max)) ** 2
-                    elif a_req < float(cfg.a_min):
-                        accel_violation_sum += (float(cfg.a_min) - a_req) ** 2
-                    if v.accel is not None and float(cfg.jerk_max) > 0:
-                        jerk_req = (float(a_req) - float(v.accel)) / dt
-                        jerk_violation = max(0.0, abs(float(jerk_req)) - float(cfg.jerk_max))
-                        jerk_violation_sum += float(jerk_violation) ** 2
-                exec_penalty = w_exec * float(accel_violation_sum) + w_jerk * float(jerk_violation_sum)
-
-                signal_cost = abs(float(delta_t))
-
-                switch_cost = 0.0
-                if ctx.prev_plan is not None:
-                    switch_cost = w_switch * _switch_distance(
-                        ctx.prev_plan,
-                        action=action,
-                        delta_t=delta_t,
-                        toas=Ts,
-                        cfg=cfg,
-                    )
-
-                penalty = hard_penalty * (order_violation + headway_violation + ring_headway_violation)
-
-                # Single-vehicle speed guidance: 引导接近 15km/h，而不是机械维持当前速度
-                speed_guidance_cost = 0.0
-                w_speed_guidance = 0.0
-                if n == 1:
-                    w_speed_guidance = 5.0
-                    target_v = 15.0 / 3.6
-                    v = vehicles_sorted[0]
-                    base_t = float(t_now) + float(getattr(v, "pending_stop_duration", 0.0)) + float(dwell_list[0])
-                    travel_time = float(Ts[0]) - float(base_t)
-                    if travel_time > 1.0:
-                        dist = max(0.0, float(v.dist_to_stopline))
-                        v_implied = dist / travel_time
-                        speed_guidance_cost = (v_implied - target_v) ** 2
-                        # print(f"[DEBUG_SPEED] Guidance: action={action}, dt={delta_t:.2f}, T={float(Ts[0]):.2f}, "
-                              # f"travel={travel_time:.2f}, dist={dist:.2f}, v_implied={v_implied:.2f} m/s, cost={speed_guidance_cost:.4f}")
-
-                J = (
-                    w_align * float(align)
-                    + w_balance * float(balance)
-                    + w_signal * float(signal_cost)
-                    + w_dwell * float(dwell_sum)
-                    # + float(switch_cost)  <-- DISABLED per user request
-                    # + float(exec_penalty) <-- DISABLED per user request
-                    + float(penalty)
-                    # + w_speed_guidance * float(speed_guidance_cost) <-- DISABLED per user request
-                )
-
-
-
-                infeasible = bool(order_violation > 1e-9 or headway_violation > 1e-9)
-
-                plan = Plan(
-                    t_now=t_now,
-                    intersection_id=str(ctx.intersection_id),
-                    signal_action=SignalAction(action=action, delta_t=float(delta_t), cost=float(signal_cost)),
-                    per_vehicle=[
-                        VehiclePlan(
-                            veh_id=str(vehicles_sorted[i].veh_id),
-                            target_toa=float(Ts[i]),
-                            target_speed=0.0,
-                            target_accel=0.0,
-                            extra_dwell_cmd=float(dwell_list[i]),
-                            exec_speed_cmd=0.0,
-                            exec_mode="PENDING",
-                        )
-                        for i in range(n)
-                    ],
-                    predicted_headways=headways_control,
-                    objective_breakdown={
-                        "J_total": float(J),
-                        "align": float(align),
-                        "balance": float(balance),
-                        "signal_cost": float(signal_cost),
-                        "dwell_sum": float(dwell_sum),
-                        "exec_penalty": float(exec_penalty),
-                        "exec_accel_violation": float(accel_violation_sum),
-                        "exec_jerk_violation": float(jerk_violation_sum),
-                        "switch_cost": float(switch_cost),
-                        "order_violation": float(order_violation),
-                        "headway_violation": float(headway_violation),
-                        "ring_headway_violation": float(ring_headway_violation),
-                        "penalty": float(penalty),
-                        "speed_guidance_cost": float(speed_guidance_cost),
-                    },
-                    infeasible_flag=bool(infeasible),
-                    notes=[],
-                )
-
-                if best is None or float(J) < float(best[0]):
-                    best = (float(J), plan)
-                    best_notes = []
-                    
-                # [DEBUG_L2_DECISION]
-                # Log a few interesting candidates (e.g. valid ones) to help explainability
-                # if n == 3 and vehicles_sorted[0].veh_id == "bus_3": (sample filter)
-                # [DEBUG_L2_DECISION]
-                # Log a few interesting candidates (e.g. valid ones) to help explainability
-                # if n == 3 and vehicles_sorted[0].veh_id == "bus_3": (sample filter)
-                if False: # simplify: log everything for small scenarios
-                     v = vehicles_sorted[0]
-                     t_travel = float(Ts[0]) - float(t_now) - float(dwell_list[0])
-                     speed_implied = float(v.dist_to_stopline) / t_travel if t_travel > 0.1 else 0.0
-                     # Detailed log for diagnosis
-                     print(f"[L2_SCAN] Action={action} dt={delta_t:.1f} v_implied={speed_implied:.1f} m/s "
-                           f"Headways={headways_control} J={J:.2f} (Align={align:.2f} Bal={balance:.2f} Pen={penalty:.2f}) "
-                           f"H_base={[snapshot.global_spacetime_gaps.get(str(x.veh_id), -1) for x in vehicles_sorted]}")
-
-    if best is None:
-        # Global fallback: no action produced any candidates for at least one vehicle.
-        notes = [
-            "L2 fallback: no feasible candidate under any action; using KEEP with kinematic ETA order.",
-            "Headway is computed as positive using T[i]-T[i+1] where vehicles are indexed tail->head.",
-        ]
-        if n == 1:
-             # print(f"[DEBUG_SPEED] FALLBACK TRIGGERED for single bus {vehicles_sorted[0].veh_id}")
-             pass
-
-
-        # naive kinematic ETA based on current speed, clamped to [v_min,v_max]
-        def eta(v: VehicleState) -> float:
-            v_ref = max(float(cfg.v_min), min(float(cfg.v_max), max(float(v.speed), 0.1)))
-            return t_now + float(v.dist_to_stopline) / v_ref
-
-        Ts = [eta(v) for v in vehicles_sorted]
-        # enforce ordering: T[i] >= T[i+1]
-        # enforce ordering: T[i] >= T[i+1]
-        for i in range(n - 2, -1, -1):
-            Ts[i] = max(float(Ts[i]), float(Ts[i + 1]))
-            
-        if snapshot.global_spacetime_gaps or (spacetime_gaps and len(spacetime_gaps) >= n - 1):
-            v_ref_h = max(1.0, float(cfg.v_max))
-            # Pre-calculate delays for relative correction in fallback
-            nominals = [
-                t_now
-                + float(getattr(v, "pending_stop_duration", 0.0))
-                + float(v.dist_to_stopline) / v_ref_h
-                for v in vehicles_sorted
-            ]
-            delays = [float(Ts[i]) - float(nominals[i]) for i in range(n)]
-
-            headways_safety = []
-            headways_control = []
-            for i in range(n - 1):
-                # Safety: local Ts diff
-                h_safety = max(0.0, float(Ts[i]) - float(Ts[i + 1]))
-                headways_safety.append(h_safety)
-                
-                rear_v = vehicles_sorted[i]
-                h_base = None
-                if snapshot.global_spacetime_gaps:
-                    h_base = snapshot.global_spacetime_gaps.get(str(rear_v.veh_id))
-                if h_base is None and spacetime_gaps and len(spacetime_gaps) >= n - 1:
-                    h_base = float(spacetime_gaps[i])
-                
-                if h_base is not None:
-                    # Control: global + relative delay
-                    headways_control.append(max(0.0, float(h_base) + float(delays[i]) - float(delays[i + 1])))
-                else:
-                    headways_control.append(h_safety)
-
-            # Boundary gap fallback (head vehicle -> next front vehicle, may be outside this TLS group).
-            head_id = str(vehicles_sorted[-1].veh_id)
-            h_base = None
-            if snapshot.global_spacetime_gaps:
-                h_base = snapshot.global_spacetime_gaps.get(head_id)
-            if h_base is None and spacetime_gaps and len(spacetime_gaps) == n:
-                try:
-                    h_base = float(spacetime_gaps[-1])
-                except Exception:
-                    h_base = None
-            if h_base is not None:
-                headways_control.append(max(0.0, float(h_base) + float(delays[-1])))
-
-            # For Plan output, we use the control headways as they represent the "global" state
-            headways = headways_control
-        else:
-            headways = [float(Ts[i] - Ts[i + 1]) for i in range(n - 1)]
-
-        return Plan(
-            t_now=t_now,
-            intersection_id=str(ctx.intersection_id),
-            signal_action=SignalAction(action="KEEP", delta_t=0.0, cost=0.0),
-            per_vehicle=[
-                VehiclePlan(
-                    veh_id=str(vehicles_sorted[i].veh_id),
-                    target_toa=float(Ts[i]),
-                    target_speed=0.0,
-                    target_accel=0.0,
-                    extra_dwell_cmd=0.0,
-                    exec_speed_cmd=0.0,
-                    exec_mode="INFEASIBLE_FALLBACK",
-                )
-                for i in range(n)
-            ],
-            predicted_headways=headways,
-            objective_breakdown={
-                "J_total": float("inf"),
-                "fallback": 1.0,
-                "l2_actions_considered": float(diag_actions_considered),
-                "l2_cand_combos_total": float(diag_cand_combos_total),
-                "l2_cand_combos_dt_feasible": float(diag_cand_combos_dt_feasible),
-                "l2_toa_samples_total": float(diag_toa_samples_total),
-            },
-            infeasible_flag=True,
-            notes=notes,
-        )
-
-    plan = best[1]
-    if not signal_controllable:
-        best_notes.append(f"Signal control disabled for {getattr(ctx, 'intersection_id', '')}")
-    # Finalize diagnostics counters for the selected plan.
-    plan.objective_breakdown = dict(plan.objective_breakdown)
-    plan.objective_breakdown.update(
-        {
-            "l2_actions_considered": float(diag_actions_considered),
-            "l2_cand_combos_total": float(diag_cand_combos_total),
-            "l2_cand_combos_dt_feasible": float(diag_cand_combos_dt_feasible),
-            "l2_toa_samples_total": float(diag_toa_samples_total),
-        }
-    )
-    plan.notes.extend(["车辆列表定义为尾->首，为保证 headway 为正，本实现使用约束：T[i] >= T[i+1]。"])
-    plan.notes.extend(best_notes)
-    
-    # if n == 1:
-    #      v_plan = plan.per_vehicle[0]
-    #      # rough check of implicit speed in plan
-    #      v_state = vehicles_sorted[0]
-    #      dist = float(v_state.dist_to_stopline)
-    #      travel = float(v_plan.target_toa) - t_now - float(v_plan.extra_dwell_cmd)
-    #      spd = dist/travel if travel > 0.1 else 0.0
-    #      print(f"[DEBUG_SPEED] L2 Decision: cost={best[0]:.4f}, target_toa={v_plan.target_toa:.2f}, "
-    #            f"dwell={v_plan.extra_dwell_cmd:.2f}, implied_v={spd:.2f} m/s")
-
-    return plan
-
-
-def plan_network(snapshot: Snapshot, candidates: List[VehicleCandidates], prev_plan: Optional[Plan], spacetime_gaps: Optional[List[float]] = None) -> Plan:
-    """Public entry: run L2 given L1 candidates and optional previous plan."""
-    ctx = l2_perceive(snapshot, prev_plan)
-    return l2_decide(snapshot, candidates, ctx, spacetime_gaps=spacetime_gaps)
 
 
 def _fallback_candidate_for_vehicle(
@@ -617,14 +131,17 @@ def l2_decide_global(
 
     cand_by_idx = {int(vc.order_index): vc for vc in candidates}
 
-    # Objective weights aligned with l2_decide
-    w_align = 0.8
-    w_balance = 1.2
-    w_signal = 0.2
-    w_dwell = 0.02
-    w_exec = 0.4
-    w_jerk = 0.1
-    hard_penalty = 200.0
+    # Objective weights for global-joint L2.
+    weights_global = adapt_weights(snapshot)
+    w_align = weights_global["w_align"]
+    w_balance = weights_global["w_balance"]
+    w_signal = weights_global["w_signal"]
+    w_dwell = weights_global.get("w_dwell", 0.02)
+    w_exec = weights_global.get("w_exec", 0.4)
+    w_jerk = weights_global.get("w_jerk", 0.1)
+    w_effort = float(weights_global.get("w_effort", 1.0))
+    hard_penalty = weights_global.get("hard_penalty", 200.0)
+    w_speed_hint = max(1.0, 1.5 * float(w_align))
 
     per_vehicle_cands: List[List[L1Candidate]] = []
     for idx in range(n):
@@ -720,8 +237,22 @@ def l2_decide_global(
             headway_violation = sum(max(0.0, float(cfg.h_min) - h) for h in headways_safety)
 
             align = 0.0
+            dynamic_w_align = w_align
+            dynamic_scale = 1.0
             for h in headways_control:
-                align += (h - float(cfg.H_target)) ** 2
+                err = abs(float(h) - float(cfg.H_target))
+                threshold = 0.2 * float(cfg.H_target)
+                scale = 1.0
+                if err > threshold:
+                    excess_ratio = (err - threshold) / float(cfg.H_target)
+                    scale = 1.0 + 5.0 * (excess_ratio ** 2)
+                    
+                align += scale * (float(h) - float(cfg.H_target)) ** 2
+                dynamic_w_align = max(dynamic_w_align, w_align * scale)
+                dynamic_scale = max(dynamic_scale, scale)
+
+            local_w_effort = float(w_effort) / max(1.0, np.sqrt(dynamic_scale))
+            local_w_exec = float(w_exec) / max(1.0, np.sqrt(dynamic_scale))
 
             balance = 0.0
             if len(headways_control) > 1:
@@ -733,9 +264,11 @@ def l2_decide_global(
             ]
             dwell_sum = float(sum(dwell_list))
 
-            # Execution consistency penalty (same as l2_decide)
+            # Execution consistency penalty.
             accel_violation_sum = 0.0
             jerk_violation_sum = 0.0
+            speed_hint_cost = 0.0
+            effort_cost = 0.0
             for i, v in enumerate(vehicles_sorted):
                 base_t = (
                     float(t_now)
@@ -752,16 +285,25 @@ def l2_decide_global(
                 v0 = max(0.0, float(v.speed))
                 dt = max(float(cfg.time_step), _EPS)
                 a_req = (v_ref - v0) / dt
+                effort_cost += float(a_req) ** 2
                 if a_req > float(cfg.a_max):
                     accel_violation_sum += (a_req - float(cfg.a_max)) ** 2
-                elif a_req < float(cfg.a_min):
+                if a_req < float(cfg.a_min):
                     accel_violation_sum += (float(cfg.a_min) - a_req) ** 2
                 if v.accel is not None and float(cfg.jerk_max) > 0:
                     jerk_req = (float(a_req) - float(v.accel)) / dt
                     jerk_violation = max(0.0, abs(float(jerk_req)) - float(cfg.jerk_max))
                     jerk_violation_sum += float(jerk_violation) ** 2
+                    
+                v_anchor = max(
+                    float(cfg.v_min),
+                    min(float(cfg.v_max), float(getattr(cfg, "v_cruise", 15.0 / 3.6))),
+                )
 
-            exec_penalty = w_exec * float(accel_violation_sum) + w_jerk * float(jerk_violation_sum)
+                local_w_speed = w_speed_hint * (dynamic_w_align / max(1e-9, float(w_align)))
+                speed_hint_cost += local_w_speed * (float(v_ref) - float(v_anchor)) ** 2
+
+            exec_penalty = local_w_exec * float(accel_violation_sum) + w_jerk * float(jerk_violation_sum)
             signal_cost = sum(abs(float(c.delta_t)) for c in cand_combo)
 
             penalty = hard_penalty * (order_violation + headway_violation)
@@ -771,7 +313,9 @@ def l2_decide_global(
                 + w_signal * float(signal_cost)
                 + w_dwell * float(dwell_sum)
                 + float(exec_penalty)
+                + float(local_w_effort) * float(effort_cost)
                 + float(penalty)
+                + float(speed_hint_cost) # Weight folded internally as local_w_speed
             )
 
             plan = Plan(
@@ -782,7 +326,13 @@ def l2_decide_global(
                     VehiclePlan(
                         veh_id=str(vehicles_sorted[i].veh_id),
                         target_toa=float(Ts[i]),
-                        target_speed=0.0,
+                        target_speed=compute_v_ref(
+                            float(vehicles_sorted[i].dist_to_stopline),
+                            t_now,
+                            float(Ts[i]),
+                            float(dwell_list[i]),
+                            float(getattr(vehicles_sorted[i], "pending_stop_duration", 0.0))
+                        ),
                         target_accel=0.0,
                         extra_dwell_cmd=float(dwell_list[i]),
                         exec_speed_cmd=0.0,
@@ -800,6 +350,11 @@ def l2_decide_global(
                     "exec_penalty": float(exec_penalty),
                     "exec_accel_violation": float(accel_violation_sum),
                     "exec_jerk_violation": float(jerk_violation_sum),
+                    "speed_hint_cost": float(speed_hint_cost),
+                    "effort_cost": float(effort_cost),
+                    "w_effort": float(local_w_effort),
+                    "w_speed_hint_base": float(w_speed_hint),
+                    "w_align_dynamic": float(dynamic_w_align),
                     "order_violation": float(order_violation),
                     "headway_violation": float(headway_violation),
                     "penalty": float(penalty),
@@ -901,7 +456,13 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
 
     # Nominal speed for headway projection (clamped).
     loop_len = max(1.0, float(getattr(cfg, "route_length", 0.0) or 0.0))
-    v_nom_raw = loop_len / max(float(n) * float(cfg.H_target), _EPS)
+    h_target_raw = max(float(cfg.H_target), 1.0)
+    h_target_min_feasible = loop_len / max(float(n) * float(cfg.v_max), _EPS)
+    h_target_max_feasible = loop_len / max(float(n) * max(float(cfg.v_min), _EPS), _EPS)
+    # User preference: do not clamp the target by loop-level feasibility.
+    # Keep min/max only for diagnostics.
+    h_target_eff = float(h_target_raw)
+    v_nom_raw = loop_len / max(float(n) * float(h_target_eff), _EPS)
     v_nom = float(max(float(cfg.v_min), min(float(cfg.v_max), float(v_nom_raw))))
     v_nom = max(v_nom, 1.0)  # avoid numerical issues in very small loops
 
@@ -952,7 +513,7 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
     # Gains convert headway error (s) into a speed correction (m/s).
     # Heuristic: prioritize catching up to the front (k_front) slightly more than waiting for the rear (k_rear),
     # otherwise the middle vehicle can get "stuck" at v_min when both adjacent headways are too large.
-    k_gain = 0.8 * v_range / max(float(cfg.H_target), 1.0)
+    k_gain = 0.45 * v_range / max(float(h_target_eff), 1.0)
     k_front = float(k_gain)
     k_rear = float(0.6 * k_gain)
 
@@ -1077,7 +638,7 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
         return float(best_v) if best_v is not None else None
 
     # Headway errors (seconds) between adjacent buses.
-    errors = [float(h) - float(cfg.H_target) for h in headways_meas]
+    errors = [float(h) - float(h_target_eff) for h in headways_meas]
 
     # Fleet-global enhancements:
     # - "MPC-lite" ordering: plan from head -> tail so rear buses can reference the planned front speed.
@@ -1089,8 +650,8 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
     guard_end_s = 0.5  # seconds margin to avoid arriving at phase boundary
     guard_req_s = 1.0  # seconds margin for EXTEND/CALLBACK request
     k_d = float(0.35)  # feedforward gain on front_rel_speed (dimensionless)
-    err_deadband_s = 0.0  # lyf 逻辑：不使用误差死区
-    k_i = 1.0  # lyf 逻辑：积分项
+    err_deadband_s = 3.0  # avoid reacting to tiny headway noise
+    k_i = 0.2  # weaker integral action to reduce speed oscillation
     k_d2 = 0.15  # lyf 逻辑：leader-of-leader 前馈
     emergency_accel_thresh = -3.5  # m/s^2，紧急制动判定阈值
 
@@ -1185,29 +746,37 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
                 v_max_cmd = float(hi)
 
         e_front_eff = 0.0 if abs(float(e_front)) <= float(err_deadband_s) else float(e_front)
+        e_rear_eff = 0.0 if abs(float(e_rear)) <= float(err_deadband_s) else float(e_rear)
+        k_rear_eff = float(k_rear_eff_global)
+        adaptive_scale = 1.0
+
+        # Provisional speed without integral term, used for anti-windup detection.
+        v_no_i = (
+            float(v_anchor)
+            + float(k_front) * float(e_front_eff)
+            - float(k_rear_eff) * float(e_rear_eff)
+            + float(ff)
+        )
+        if veh_id in prev_by_id:
+            v_no_i = 0.9 * float(v_no_i) + 0.1 * float(prev_by_id[veh_id])
+        v_no_i = float(max(float(cfg.v_min), min(float(v_cap), float(v_no_i))))
+        v_no_i = float(max(float(v_min_cmd), min(float(v_max_cmd), float(v_no_i))))
+
         # lyf 逻辑：积分项（带防 windup）
         prev_accum = float(prev_accum_error_by_id.get(str(veh_id), 0.0))
-        new_accum = float(prev_accum) + float(e_front_eff) * float(dt)
+        if (float(v_no_i) >= float(v_max_cmd) - 1e-6 and float(e_front_eff) > 0.0) or (
+            float(v_no_i) <= float(v_min_cmd) + 1e-6 and float(e_front_eff) < 0.0
+        ):
+            # Anti-windup: do not integrate in the direction that is currently saturating.
+            new_accum = float(prev_accum)
+        else:
+            new_accum = float(prev_accum) + float(e_front_eff) * float(dt)
         accum_limit = 200.0
         new_accum = max(-float(accum_limit), min(float(accum_limit), float(new_accum)))
         new_accum_error_by_id[str(veh_id)] = float(new_accum)
         v_integral = float(k_i) * float(new_accum)
 
-        e_rear_eff = 0.0 if abs(float(e_rear)) <= float(err_deadband_s) else float(e_rear)
-        k_rear_eff = float(k_rear_eff_global)
-        adaptive_scale = 1.0
-        v_des = (
-            float(v_anchor)
-            + float(k_front) * float(e_front_eff)
-            - float(k_rear_eff) * float(e_rear_eff)
-            + float(ff)
-            + float(v_integral)
-        )
-
-        # Light smoothing to reduce jitter (by vehicle id).
-        if veh_id in prev_by_id:
-            v_des = 0.7 * float(v_des) + 0.3 * float(prev_by_id[veh_id])
-
+        v_des = float(v_no_i) + float(v_integral)
         v_des = float(max(float(cfg.v_min), min(float(v_cap), float(v_des))))
         v_des = float(max(float(v_min_cmd), min(float(v_max_cmd), float(v_des))))
 
@@ -1522,7 +1091,7 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
     # For reporting/debug, the "current" headways are the measured ones we are controlling against.
     h_best = [float(h) for h in headways_meas]
     avg_h = sum(h_best) / max(1, len(h_best))
-    align = sum((float(h) - float(cfg.H_target)) ** 2 for h in h_best)
+    align = sum((float(h) - float(h_target_eff)) ** 2 for h in h_best)
     balance = sum((float(h) - float(avg_h)) ** 2 for h in h_best)
     J_best = float(3.0 * float(balance) + 1.0 * float(align))
 
@@ -1599,7 +1168,7 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
                 except Exception:
                     h_rear = None
 
-            err = float(h_rear) - float(cfg.H_target) if h_rear is not None else 0.0
+            err = float(h_rear) - float(h_target_eff) if h_rear is not None else 0.0
             extra = float(k_hold) * float(err) if float(err) > 0.0 else 0.0
             planned_extra = float(max(0.0, min(float(max_extra_hold_s), float(extra))))
             planned_total = float(base_dwell) + float(planned_extra)
@@ -1695,6 +1264,10 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
             "k_front": float(k_front),
             "k_rear": float(k_rear),
             "k_d": float(k_d),
+            "H_target_raw": float(h_target_raw),
+            "H_target_effective": float(h_target_eff),
+            "H_target_min_feasible": float(h_target_min_feasible),
+            "H_target_max_feasible": float(h_target_max_feasible),
         },
         infeasible_flag=False,
         notes=["Fleet-global controller: adjacent headway balance + target tracking."],
@@ -1714,6 +1287,10 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
                 "err_deadband_s": float(err_deadband_s),
                 "k_i": float(k_i),
                 "k_d2": float(k_d2),
+                "H_target_raw": float(h_target_raw),
+                "H_target_effective": float(h_target_eff),
+                "H_target_min_feasible": float(h_target_min_feasible),
+                "H_target_max_feasible": float(h_target_max_feasible),
             },
             "stop_dwell": {
                 "per_vehicle": stop_state,

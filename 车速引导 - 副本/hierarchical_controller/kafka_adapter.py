@@ -101,7 +101,10 @@ class KafkaStateAdapter:
             intersection_id = signal_data.get("trafficSignalId", "UNKNOWN")
         
         # 3. Parse Vehicles
-        vehicles = self._parse_vehicles(participants_data, t_now, self.adapter_cfg.junction_map.get(intersection_id))
+        target_junction_id = self.adapter_cfg.junction_map.get(str(intersection_id))
+        if target_junction_id is None and str(intersection_id) in set(self.adapter_cfg.junction_map.values()):
+            target_junction_id = str(intersection_id)
+        vehicles = self._parse_vehicles(participants_data, t_now, target_junction_id)
 
         return Snapshot(
             t_now=float(t_now),
@@ -665,15 +668,25 @@ def convert_plan_to_control_data(
     # Map action/delta_t to integer seconds
     # Protocol: "controlTime": integer seconds, positive=extend, negative=shorten.
     control_time = 0
+    try:
+        delta_t = max(0.0, float(cmd.delta_t))
+    except Exception:
+        delta_t = 0.0
+
+    # Keep sub-second non-zero commands effective at protocol level.
+    delta_seconds = int(round(float(delta_t)))
+    if float(delta_t) > 0.0 and delta_seconds <= 0:
+        delta_seconds = 1
+
     if cmd.action == "GREEN_EXTEND":
-        control_time = int(cmd.delta_t)
+        control_time = int(delta_seconds)
     elif cmd.action == "GREEN_CALLBACK":
-        control_time = -int(cmd.delta_t)
+        control_time = -int(delta_seconds)
     
     return {
         "timestamp": int(time.time() * 1000),
         "msgCnt": int(time.time()), # Simple counter
         "intersectionId": str(plan.intersection_id),
         "trafficLightId": int(traffic_light_id), # Need correct phase ID
-        "controlTime": control_time
+        "controlTime": int(control_time)
     }
