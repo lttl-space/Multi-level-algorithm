@@ -1,0 +1,6 @@
+# Generated simulation outputs
+车速引导 - 副本/results/
+
+# Python cache
+**/__pycache__/
+*.pyc
