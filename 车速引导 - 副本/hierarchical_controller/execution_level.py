@@ -37,7 +37,7 @@ def _clip(x: float, lo: float, hi: float) -> float:
 def _predict_reachability(vehicle: VehicleState, cfg: ControllerConfig) -> Tuple[float, float]:
     """Return (t_min_travel, t_max_travel) relative seconds from now (without extra dwell)."""
     return reachable_time_bounds(
-        dist=float(vehicle.dist_to_stopline),
+        dist=float(vehicle.control_distance()),
         v0=float(vehicle.speed),
         v_min=float(cfg.v_min),
         v_max=float(cfg.v_max),
@@ -79,7 +79,7 @@ def l0_decide_vehicle(
         infeasible_time = True
         time_to_go = _EPS
 
-    dist = max(0.0, float(vehicle.dist_to_stopline))
+    dist = float(vehicle.control_distance())
     v_ref_raw = dist / time_to_go if dist > 0 else 0.0
     v_ref = _clip(v_ref_raw, float(cfg.v_min), float(cfg.v_max))
 
@@ -205,7 +205,7 @@ def apply_execution(
         vp = plan_by_id.get(v.veh_id)
         if vp is None:
             # Should not happen; fallback to immediate ETA.
-            target_toa = ctx.t_now + float(v.dist_to_stopline) / max(float(ctx.cfg.v_min), 0.1)
+            target_toa = ctx.t_now + float(v.control_distance()) / max(float(ctx.cfg.v_min), 0.1)
             dwell = 0.0
         else:
             target_toa = float(vp.target_toa)

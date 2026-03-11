@@ -252,21 +252,37 @@ def l1_predict(vehicle: VehicleState, ctx: L1Context) -> Reachability:
     v_max_effective = float(cfg.v_max)
     t_delay_event = 0.0
     
+    signal_dist = float(vehicle.signal_distance())
     v_pos = float(getattr(vehicle, "global_distance", 0.0))
-    stopline_pos = v_pos + float(vehicle.dist_to_stopline)
+    stopline_pos = v_pos + float(signal_dist)
+    veh_tl_id = str(getattr(vehicle, "next_tl_id", "") or "")
     
     for event in ctx.events:
-        if not event.active:
+        if not bool(getattr(event, "active", True)):
             continue
+
+        # Optional event active-time gating.
+        t_start = getattr(event, "start_time", None)
+        if t_start is not None and float(ctx.t_now) + 1e-9 < float(t_start):
+            continue
+        t_end = getattr(event, "end_time", None)
+        if t_end is not None and float(ctx.t_now) > float(t_end) + 1e-9:
+            continue
+
+        # Optional intersection scoping. When both sides provide TLS id, enforce matching.
+        evt_tl = str(getattr(event, "intersection_id", "") or "")
+        if evt_tl and veh_tl_id and evt_tl != veh_tl_id:
+            continue
+
         # Overlap check over the trajectory [v_pos, stopline_pos]
         if max(v_pos, float(event.location_start)) < min(stopline_pos, float(event.location_end)):
             if event.event_type == "SPEED_LIMIT":
-                v_max_effective = min(v_max_effective, float(event.severity))
+                v_max_effective = min(v_max_effective, max(0.1, float(event.severity)))
             elif event.event_type == "DELAY":
-                t_delay_event += float(event.severity)
+                t_delay_event += max(0.0, float(event.severity))
 
     travel_min, travel_max = reachable_time_bounds(
-        dist=float(vehicle.dist_to_stopline),
+        dist=float(signal_dist),
         v0=float(vehicle.speed),
         v_min=float(cfg.v_min),
         v_max=float(v_max_effective),
@@ -353,7 +369,7 @@ def _delta_t_range_for_overlap(
 def l1_decide(vehicle: VehicleState, reach: Reachability, ctx: L1Context) -> VehicleCandidates:
     """L1-Decision: generate Top-M candidates per action for this vehicle."""
     cfg = ctx.config
-    dist = float(vehicle.dist_to_stopline)
+    dist = float(vehicle.signal_distance())
     t_now = float(ctx.t_now)
 
     reach_window = TimeWindow(start=float(reach.t_min_abs), end=float(reach.t_max_abs))
@@ -544,6 +560,10 @@ def build_candidates_joint(snapshot: Snapshot) -> List[VehicleCandidates]:
         ctx = l1_perceive(one)
         reach = l1_predict(v_local, ctx)
         vc0 = l1_decide(v_local, reach, ctx)
+        by_action = dict(vc0.by_action)
+        if bool(getattr(v, "signal_locked_keep", False)):
+            keep_only = list(by_action.get("KEEP", []))
+            by_action = {a: (keep_only if a == "KEEP" else []) for a in ACTIONS}
         out.append(
             VehicleCandidates(
                 veh_id=str(v.veh_id),
@@ -551,7 +571,7 @@ def build_candidates_joint(snapshot: Snapshot) -> List[VehicleCandidates]:
                 reachable_min_abs=float(vc0.reachable_min_abs),
                 reachable_max_abs=float(vc0.reachable_max_abs),
                 dwell_slack=float(vc0.dwell_slack),
-                by_action=dict(vc0.by_action),
+                by_action=by_action,
             )
         )
     return out

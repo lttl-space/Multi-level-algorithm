@@ -14,13 +14,18 @@ class DisturbanceEvent:
     location_end: float    # global distance end
     severity: float        # e.g., max_speed in m/s for SPEED_LIMIT, or delay in seconds for DELAY
     active: bool = True
+    # Optional metadata used by the coordination layer and deployment adapters.
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+    intersection_id: Optional[str] = None
+    confidence: float = 1.0
 
 @dataclass
 class VehicleState:
     """Vehicle snapshot at a single control tick.
 
     Units:
-      - dist_to_stopline: meters (>=0), along the driving direction to the next stopline.
+      - dist_to_stopline: meters (>=0), legacy planning distance used for backward compatibility.
       - speed: m/s (>=0)
       - accel: m/s^2 (optional)
       - dwell_elapsed: seconds (>=0)
@@ -51,6 +56,25 @@ class VehicleState:
     # Optional: multiple upcoming TLS entries (ordered by distance). Each entry is a dict with keys:
     # tl_id, tl_index, tl_dist, conn_state, remaining, green_segments_abs.
     upcoming_tls: Optional[List[Dict[str, object]]] = None
+    # Optional: reference distance for speed/ToA control.
+    control_ref_dist: Optional[float] = None
+    # Optional: reference distance for signal-window reachability.
+    signal_ref_dist: Optional[float] = None
+    # When True, the vehicle still participates in global ToA/headway optimization,
+    # but its signal action is locked to KEEP (no TLS actuation this tick).
+    signal_locked_keep: bool = False
+
+    def control_distance(self) -> float:
+        raw = self.control_ref_dist
+        if raw is None:
+            raw = self.dist_to_stopline
+        return max(0.0, float(raw))
+
+    def signal_distance(self) -> float:
+        raw = self.signal_ref_dist
+        if raw is None:
+            raw = self.next_tl_dist if self.next_tl_dist is not None else self.dist_to_stopline
+        return max(0.0, float(raw))
 
 
 @dataclass

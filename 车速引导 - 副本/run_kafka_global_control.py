@@ -126,7 +126,7 @@ class _NullRecorder:
 
 
 def _init_db_recorder(args: argparse.Namespace, run_dir: str):
-    mode = str(getattr(args, "db_mode", "sqlite") or "sqlite").strip().lower()
+    mode = str(getattr(args, "db_mode", "mysql") or "mysql").strip().lower()
     if mode == "none":
         print("[db] disabled (--db-mode none)")
         return _NullRecorder()
@@ -230,6 +230,504 @@ def _get_message_time(payload: Dict[str, Any]) -> Optional[float]:
     return None
 
 
+def _normalize_signal_id(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        if "id" in value:
+            value = value.get("id")
+        else:
+            return None
+    try:
+        text = str(value).strip()
+    except Exception:
+        return None
+    return text or None
+
+
+def _signal_id_keys(value: Any) -> List[str]:
+    text = _normalize_signal_id(value)
+    if not text:
+        return []
+    keys = [text]
+    lower = text.lower()
+    if lower != text:
+        keys.append(lower)
+    return keys
+
+
+def _extract_signal_id(payload: Any) -> Optional[str]:
+    if not isinstance(payload, dict):
+        return None
+
+    intersections = payload.get("intersections", [])
+    if isinstance(intersections, list):
+        for item in intersections:
+            if not isinstance(item, dict):
+                continue
+            signal_id = _normalize_signal_id(item.get("intersectionId"))
+            if signal_id:
+                return signal_id
+
+    for key in ("trafficSignalId", "intersectionId", "signalId", "id"):
+        signal_id = _normalize_signal_id(payload.get(key))
+        if signal_id:
+            return signal_id
+    return None
+
+
+def _coerce_float(value: Any, *, scale: float = 1.0) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(value) * float(scale)
+    except Exception:
+        return None
+
+
+def _coerce_int(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except Exception:
+        return None
+
+
+def _coerce_bool(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text in {"1", "true", "yes", "y", "on"}:
+        return True
+    if text in {"0", "false", "no", "n", "off"}:
+        return False
+    return None
+
+
+def _normalize_conn_state(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    return text[:1]
+
+
+def _append_unique(items: List[str], value: Any) -> None:
+    text = _normalize_signal_id(value)
+    if not text:
+        return
+    if text not in items:
+        items.append(text)
+
+
+def _merge_green_segments(segments: Iterable[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    cleaned: List[Tuple[float, float]] = []
+    for raw_a, raw_b in list(segments or []):
+        try:
+            a = float(raw_a)
+            b = float(raw_b)
+        except Exception:
+            continue
+        if b <= a:
+            continue
+        cleaned.append((a, b))
+    if not cleaned:
+        return []
+    cleaned.sort(key=lambda item: (item[0], item[1]))
+    merged: List[List[float]] = []
+    for a, b in cleaned:
+        if not merged or a > merged[-1][1] + 1e-6:
+            merged.append([a, b])
+        else:
+            merged[-1][1] = max(float(merged[-1][1]), b)
+    return [(float(a), float(b)) for a, b in merged]
+
+
+def _derive_conn_state_from_segments(
+    t_now: float,
+    green_segments_abs: Iterable[Tuple[float, float]],
+) -> Tuple[Optional[str], Optional[float]]:
+    segs = _merge_green_segments(green_segments_abs)
+    if not segs:
+        return None, None
+    for a, b in segs:
+        if float(a) <= float(t_now) + 1e-6 <= float(b) + 1e-6:
+            return "g", max(0.0, float(b) - float(t_now))
+        if float(a) > float(t_now) + 1e-6:
+            return "r", max(0.0, float(a) - float(t_now))
+    return "r", 0.0
+
+
+def _build_junction_context(raw_map: Any) -> Tuple[Dict[str, str], Dict[str, Dict[str, Any]]]:
+    lookup: Dict[str, str] = {}
+    meta_by_junction: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(raw_map, dict):
+        return lookup, meta_by_junction
+
+    def _ensure_meta(canonical: Any) -> Optional[Dict[str, Any]]:
+        canonical_id = _normalize_signal_id(canonical)
+        if not canonical_id:
+            return None
+        meta = meta_by_junction.setdefault(
+            canonical_id,
+            {
+                "junction_id": canonical_id,
+                "aliases": [],
+                "external_ids": [],
+                "spat_ids": [],
+                "traffic_signal_ids": [],
+                "tl_index": None,
+                "conn_state_hint": None,
+                "signal_locked_keep": False,
+            },
+        )
+        _append_unique(meta["aliases"], canonical_id)
+        return meta
+
+    def _add(alias: Any, canonical: Any, *, bucket: Optional[str] = None) -> None:
+        canonical_id = _normalize_signal_id(canonical)
+        if not canonical_id:
+            return
+        meta = _ensure_meta(canonical_id)
+        if meta is None:
+            return
+        alias_id = _normalize_signal_id(alias)
+        if alias_id:
+            _append_unique(meta["aliases"], alias_id)
+            if bucket in {"external_ids", "spat_ids", "traffic_signal_ids"}:
+                _append_unique(meta[bucket], alias_id)
+        for key in _signal_id_keys(alias):
+            lookup[key] = canonical_id
+
+    for raw_key, raw_value in raw_map.items():
+        key_id = _normalize_signal_id(raw_key)
+
+        if isinstance(raw_value, str):
+            canonical_id = _normalize_signal_id(raw_value) or key_id
+            if canonical_id:
+                _add(canonical_id, canonical_id)
+            if key_id:
+                _add(key_id, canonical_id, bucket="external_ids")
+            continue
+
+        if isinstance(raw_value, list):
+            if not key_id:
+                continue
+            _add(key_id, key_id)
+            for alias in raw_value:
+                _add(alias, key_id, bucket="external_ids")
+            continue
+
+        if isinstance(raw_value, dict):
+            canonical_id = (
+                _normalize_signal_id(raw_value.get("junction_id"))
+                or _normalize_signal_id(raw_value.get("internal_id"))
+                or _normalize_signal_id(raw_value.get("sumo_junction_id"))
+                or _normalize_signal_id(raw_value.get("target_junction_id"))
+                or key_id
+            )
+            if not canonical_id:
+                continue
+
+            _add(canonical_id, canonical_id)
+            if key_id:
+                bucket = "external_ids" if key_id != canonical_id else None
+                _add(key_id, canonical_id, bucket=bucket)
+
+            meta = _ensure_meta(canonical_id)
+            if meta is None:
+                continue
+
+            tl_index = None
+            for tl_index_key in ("tl_index", "tls_index", "next_tl_index", "link_index"):
+                tl_index = _coerce_int(raw_value.get(tl_index_key))
+                if tl_index is not None:
+                    meta["tl_index"] = tl_index
+                    break
+
+            for conn_key in ("conn_state_hint", "default_conn_state", "conn_state"):
+                conn_hint = _normalize_conn_state(raw_value.get(conn_key))
+                if conn_hint:
+                    meta["conn_state_hint"] = conn_hint
+                    break
+
+            locked_keep = _coerce_bool(raw_value.get("signal_locked_keep"))
+            if locked_keep is not None:
+                meta["signal_locked_keep"] = bool(locked_keep)
+
+            for alias_key in (
+                "aliases",
+                "external_ids",
+                "signal_ids",
+                "spat_ids",
+                "traffic_signal_ids",
+            ):
+                aliases = raw_value.get(alias_key)
+                bucket = None
+                if alias_key in {"external_ids", "signal_ids"}:
+                    bucket = "external_ids"
+                elif alias_key == "spat_ids":
+                    bucket = "spat_ids"
+                elif alias_key == "traffic_signal_ids":
+                    bucket = "traffic_signal_ids"
+                if isinstance(aliases, list):
+                    for alias in aliases:
+                        _add(alias, canonical_id, bucket=bucket)
+                elif aliases is not None:
+                    _add(aliases, canonical_id, bucket=bucket)
+            continue
+
+        if key_id:
+            _add(key_id, key_id)
+
+    return lookup, meta_by_junction
+
+
+def _build_junction_lookup(raw_map: Any) -> Dict[str, str]:
+    lookup, _meta = _build_junction_context(raw_map)
+    return lookup
+
+
+def _resolve_junction_id(signal_id: Any, junction_lookup: Dict[str, str]) -> Optional[str]:
+    for key in _signal_id_keys(signal_id):
+        resolved = junction_lookup.get(key)
+        if resolved:
+            return resolved
+    return None
+
+
+def _format_signal_log_label(payload: Any, junction_lookup: Dict[str, str]) -> str:
+    raw_signal_id = _extract_signal_id(payload)
+    if raw_signal_id is None:
+        return "Unknown"
+    resolved = _resolve_junction_id(raw_signal_id, junction_lookup)
+    if resolved and resolved != raw_signal_id:
+        return f"{raw_signal_id} -> {resolved}"
+    return str(raw_signal_id)
+
+
+def _extract_spat_green_segments(intersection_payload: Dict[str, Any], t_now: float) -> List[Tuple[float, float]]:
+    segments: List[Tuple[float, float]] = []
+    if not isinstance(intersection_payload, dict):
+        return segments
+    phases = intersection_payload.get("phases", [])
+    if not isinstance(phases, list):
+        return segments
+    for phase in phases:
+        if not isinstance(phase, dict):
+            continue
+        phase_states = phase.get("phaseStates", [])
+        if not isinstance(phase_states, list):
+            continue
+        for state in phase_states:
+            if not isinstance(state, dict):
+                continue
+            if _coerce_int(state.get("light")) != 5:
+                continue
+            counting = state.get("timing", {}).get("counting", {})
+            if not isinstance(counting, dict):
+                continue
+            start_s = _coerce_float(counting.get("startTime"), scale=0.1)
+            end_s = _coerce_float(counting.get("likelyEndTime"), scale=0.1)
+            if start_s is None or end_s is None or end_s <= start_s:
+                continue
+            segments.append((float(t_now) + float(start_s), float(t_now) + float(end_s)))
+    return _merge_green_segments(segments)
+
+
+def _merge_signal_cache_entry(
+    previous: Optional[Dict[str, Any]],
+    incoming: Dict[str, Any],
+) -> Dict[str, Any]:
+    merged: Dict[str, Any] = dict(previous or {})
+    for key in (
+        "junction_id",
+        "tl_index",
+        "conn_state",
+        "phase_note",
+        "source_topic",
+        "signal_locked_keep",
+    ):
+        value = incoming.get(key)
+        if value is not None and value != "":
+            merged[key] = value
+
+    remaining = incoming.get("remaining")
+    if remaining is not None:
+        merged["remaining"] = float(remaining)
+
+    timestamp = incoming.get("timestamp")
+    if timestamp is not None:
+        merged["timestamp"] = float(timestamp)
+
+    green_segments = incoming.get("green_segments_abs")
+    if green_segments:
+        merged["green_segments_abs"] = _merge_green_segments(green_segments)
+    elif "green_segments_abs" not in merged:
+        merged["green_segments_abs"] = []
+
+    raw_ids: List[str] = []
+    for raw_id in list(merged.get("raw_ids") or []):
+        _append_unique(raw_ids, raw_id)
+    for raw_id in list(incoming.get("raw_ids") or []):
+        _append_unique(raw_ids, raw_id)
+    raw_signal_id = incoming.get("raw_signal_id")
+    if raw_signal_id is not None:
+        _append_unique(raw_ids, raw_signal_id)
+    merged["raw_ids"] = raw_ids
+    return merged
+
+
+def _extract_signal_cache_entries(
+    payload: Any,
+    *,
+    source_topic: str,
+    junction_lookup: Dict[str, str],
+    junction_meta_by_id: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    entries: List[Dict[str, Any]] = []
+    if not isinstance(payload, dict):
+        return entries
+
+    t_now = _get_message_time(payload)
+    if t_now is None:
+        t_now = float(time.time())
+
+    intersections = payload.get("intersections", [])
+    if isinstance(intersections, list) and intersections:
+        for item in intersections:
+            if not isinstance(item, dict):
+                continue
+            raw_signal_id = _normalize_signal_id(item.get("intersectionId"))
+            if not raw_signal_id:
+                continue
+            junction_id = _resolve_junction_id(raw_signal_id, junction_lookup) or raw_signal_id
+            meta = dict(junction_meta_by_id.get(junction_id) or {})
+            green_segments = _extract_spat_green_segments(item, float(t_now))
+            conn_state, remaining = _derive_conn_state_from_segments(float(t_now), green_segments)
+            entries.append(
+                {
+                    "junction_id": str(junction_id),
+                    "raw_signal_id": str(raw_signal_id),
+                    "raw_ids": [str(raw_signal_id)],
+                    "timestamp": float(t_now),
+                    "green_segments_abs": list(green_segments),
+                    "remaining": remaining,
+                    "conn_state": conn_state or meta.get("conn_state_hint"),
+                    "tl_index": meta.get("tl_index"),
+                    "signal_locked_keep": bool(meta.get("signal_locked_keep", False)),
+                    "phase_note": f"SPAT:{payload.get('name') or raw_signal_id}",
+                    "source_topic": str(source_topic),
+                }
+            )
+        return entries
+
+    raw_signal_id = _extract_signal_id(payload)
+    if not raw_signal_id:
+        return entries
+    junction_id = _resolve_junction_id(raw_signal_id, junction_lookup) or raw_signal_id
+    meta = dict(junction_meta_by_id.get(junction_id) or {})
+    green_remain = _coerce_float(payload.get("greenRemainTime"))
+    yellow_remain = _coerce_float(payload.get("yellowRemainTime"))
+    red_remain = _coerce_float(payload.get("redRemainTime"))
+    conn_state = None
+    remaining = None
+    green_segments: List[Tuple[float, float]] = []
+    if green_remain is not None and green_remain > 0.0:
+        conn_state = "g"
+        remaining = float(green_remain)
+        green_segments = [(float(t_now), float(t_now) + float(green_remain))]
+    elif yellow_remain is not None and yellow_remain > 0.0:
+        conn_state = "y"
+        remaining = float(yellow_remain)
+    elif red_remain is not None and red_remain > 0.0:
+        conn_state = "r"
+        remaining = float(red_remain)
+
+    entries.append(
+        {
+            "junction_id": str(junction_id),
+            "raw_signal_id": str(raw_signal_id),
+            "raw_ids": [str(raw_signal_id)],
+            "timestamp": float(t_now),
+            "green_segments_abs": list(green_segments),
+            "remaining": remaining,
+            "conn_state": conn_state or meta.get("conn_state_hint"),
+            "tl_index": meta.get("tl_index"),
+            "signal_locked_keep": bool(meta.get("signal_locked_keep", False)),
+            "phase_note": f"RealtimePhase:{payload.get('phasePosition')}",
+            "source_topic": str(source_topic),
+        }
+    )
+    return entries
+
+
+def _match_vehicle_to_reference_context(
+    lat: float,
+    lon: float,
+    reference_trajectory: List[Any],
+    *,
+    max_distance_m: float = 3.0,
+    max_upcoming_tls: int = 3,
+) -> Optional[Dict[str, Any]]:
+    if not reference_trajectory:
+        return None
+
+    closest_index = -1
+    closest_point = None
+    min_dist_m = float("inf")
+    for idx, pt in enumerate(reference_trajectory):
+        try:
+            d_m = _haversine_m(float(lat), float(lon), float(pt.latitude), float(pt.longitude))
+        except Exception:
+            continue
+        if d_m < min_dist_m:
+            min_dist_m = d_m
+            closest_index = idx
+            closest_point = pt
+
+    if closest_point is None or min_dist_m > float(max_distance_m):
+        return None
+
+    current_global = float(getattr(closest_point, "global_distance", 0.0) or 0.0)
+    upcoming_tls: List[Dict[str, Any]] = []
+    seen_tls: set[str] = set()
+    for pt in reference_trajectory[max(0, int(closest_index)) :]:
+        raw_tl_id = _normalize_signal_id(getattr(pt, "traffic_light_id", None))
+        tl_local_dist = _coerce_float(getattr(pt, "distance_to_stopline", None))
+        future_global = _coerce_float(getattr(pt, "global_distance", None))
+        if not raw_tl_id or tl_local_dist is None or future_global is None:
+            continue
+        if raw_tl_id in seen_tls:
+            continue
+        tl_dist = max(0.0, float(future_global) - float(current_global) + float(tl_local_dist))
+        upcoming_tls.append(
+            {
+                "raw_tl_id": str(raw_tl_id),
+                "tl_dist": float(tl_dist),
+            }
+        )
+        seen_tls.add(raw_tl_id)
+        if len(upcoming_tls) >= max(1, int(max_upcoming_tls)):
+            break
+
+    return {
+        "distance_to_stopline": float(getattr(closest_point, "distance_to_stopline", 0.0) or 0.0),
+        "global_distance": float(current_global),
+        "next_tl_id": _normalize_signal_id(getattr(closest_point, "traffic_light_id", None)),
+        "distance_to_path_m": float(min_dist_m),
+        "upcoming_tls": upcoming_tls,
+    }
+
+
 def _compute_headways(
     *,
     snapshot,
@@ -323,7 +821,15 @@ def main() -> int:
 
     parser.add_argument("--config", default="real_vehicle_examples/controller_config.json", help="Path to controller_config.json")
     parser.add_argument("--net", default="", help="SUMO net file for map matching (Optional)")
-    parser.add_argument("--junction-map", default="config/junction_map.json", help="JSON file mapping signalId->junctionId")
+    parser.add_argument(
+        "--junction-map",
+        default="config/junction_map.json",
+        help=(
+            "JSON file mapping external signal IDs to internal junction IDs. "
+            "Supports legacy {'13': 'J15'} and rich entries like "
+            "{'J15': {'aliases': ['13'], 'traffic_signal_ids': ['c3'], 'tl_index': 0}}."
+        ),
+    )
     parser.add_argument("--record-only", action="store_true", help="Run in data recording mode only (no control logic).")
     parser.add_argument("--station-positions", help="Optional JSON {station_id: global_distance}.")
     parser.add_argument("--out-plan", help="Optional path to dump latest internal plan JSON.")
@@ -336,20 +842,19 @@ def main() -> int:
     parser.add_argument(
         "--db-mode",
         choices=("none", "sqlite", "mysql"),
-        default="sqlite",
+        default="mysql",
         help="Database recording backend for input/output logs.",
     )
     parser.add_argument("--sqlite-path", default="", help="SQLite path (default: <run-dir>/kafka_control.db).")
     parser.add_argument("--mysql-host", default=os.getenv("MYSQL_HOST", "127.0.0.1"))
     parser.add_argument("--mysql-user", default=os.getenv("MYSQL_USER", "root"))
-    parser.add_argument("--mysql-password", default=os.getenv("MYSQL_PASSWORD", ""))
+    parser.add_argument("--mysql-password", default=os.getenv("MYSQL_PASSWORD", "133655"))
     parser.add_argument("--mysql-database", default=os.getenv("MYSQL_DATABASE", "traffic_control_db"))
 
     args = parser.parse_args()
 
     # --- Mode: Metrics Only (no control) ---
     if args.metrics_only:
-        import os
         import gps
 
         run_dir = _init_run_dir(args.out_dir, mode="metrics")
@@ -579,7 +1084,26 @@ def main() -> int:
         return 1
 
     cfg = load_controller_config_json(str(args.config))
-    junction_map = _load_json(str(args.junction_map)) or {}
+    junction_map_raw = _load_json(str(args.junction_map)) or {}
+    junction_lookup, junction_meta_by_id = _build_junction_context(junction_map_raw)
+    canonical_junction_ids = sorted(junction_meta_by_id.keys())
+    external_aliases = sorted(k for k, v in junction_lookup.items() if str(k).lower() != str(v).lower())
+    configured_tls_indices = sum(
+        1 for meta in junction_meta_by_id.values() if meta.get("tl_index") is not None
+    )
+    if canonical_junction_ids:
+        print(
+            f"[cfg] Loaded junction map: {len(canonical_junction_ids)} internal IDs, "
+            f"{len(external_aliases)} external aliases, "
+            f"{configured_tls_indices} TLS index hints."
+        )
+    else:
+        print(f"[cfg][warn] Junction map is empty: {args.junction_map}")
+    if canonical_junction_ids and not external_aliases:
+        print(
+            "[cfg][warn] Junction map only contains internal IDs. External signal IDs "
+            "(for example c2 / 13) will not resolve until aliases are added."
+        )
 
     fixed_order_list = [x.strip() for x in args.fixed_order.split(",") if x.strip()] if args.fixed_order else None
     explicit_vehicle_ids = [x.strip() for x in args.vehicle_ids.split(",") if x.strip()] if args.vehicle_ids else None
@@ -590,7 +1114,7 @@ def main() -> int:
 
     adapter_cfg = KafkaAdapterConfig(
         net_file=str(args.net),
-        junction_map=dict(junction_map),
+        junction_map=dict(junction_lookup),
         route_length=float(getattr(cfg, "route_length", 0.0) or 0.0),
         use_negative_dist_as_global=True,
         fixed_vehicle_order=fixed_order_list,
@@ -625,6 +1149,7 @@ def main() -> int:
 
     latest_participants: Optional[Dict[str, Any]] = None
     latest_signal: Optional[Dict[str, Any]] = None
+    latest_signals_by_junction: Dict[str, Dict[str, Any]] = {}
     latest_participants_ts: Optional[float] = None
     latest_signal_ts: Optional[float] = None
     latest_participants_seq: int = 0
@@ -658,6 +1183,7 @@ def main() -> int:
     last_waiting_log_s = 0.0
     last_trim_log_s = 0.0
     prev_plan = None
+    warned_unresolved_signal_ids: set[str] = set()
     try:
 
 
@@ -683,13 +1209,28 @@ def main() -> int:
                     elif msg.topic in (args.topic_spat, args.topic_signal):
                         latest_signal = payload
                         latest_signal_ts = _get_message_time(payload)
+                        for cache_entry in _extract_signal_cache_entries(
+                            payload,
+                            source_topic=str(msg.topic),
+                            junction_lookup=junction_lookup,
+                            junction_meta_by_id=junction_meta_by_id,
+                        ):
+                            junction_id = str(cache_entry.get("junction_id"))
+                            latest_signals_by_junction[junction_id] = _merge_signal_cache_entry(
+                                latest_signals_by_junction.get(junction_id),
+                                cache_entry,
+                            )
                         if isinstance(payload, dict):
-                            # Try to extract intersection ID for logging
-                            iid = "Unknown"
-                            intersections = payload.get("intersections", [])
-                            if intersections and isinstance(intersections[0], dict):
-                                iid = intersections[0].get("intersectionId", {}).get("id", "Unknown")
-                            print(f"已记录信号数据 [topic={msg.topic}, 路口: {iid}]")
+                            signal_label = _format_signal_log_label(payload, junction_lookup)
+                            print(f"已记录信号数据 [topic={msg.topic}, 路口: {signal_label}]")
+                            raw_signal_id = _extract_signal_id(payload)
+                            resolved_signal_id = _resolve_junction_id(raw_signal_id, junction_lookup)
+                            if raw_signal_id and resolved_signal_id is None and raw_signal_id not in warned_unresolved_signal_ids:
+                                print(
+                                    f"[warn] Signal ID '{raw_signal_id}' is not mapped in {args.junction_map}. "
+                                    "Map matching to internal J* junctions may be degraded."
+                                )
+                                warned_unresolved_signal_ids.add(raw_signal_id)
 
             if latest_participants is None:
                 now_s = time.time()
@@ -723,6 +1264,17 @@ def main() -> int:
                                 latest_participants_ts * 1000.0 if latest_participants_ts else time.time() * 1000.0
                             )
                             latest_signal_ts = latest_participants_ts
+                            for cache_entry in _extract_signal_cache_entries(
+                                latest_signal,
+                                source_topic="signal.jsonl",
+                                junction_lookup=junction_lookup,
+                                junction_meta_by_id=junction_meta_by_id,
+                            ):
+                                junction_id = str(cache_entry.get("junction_id"))
+                                latest_signals_by_junction[junction_id] = _merge_signal_cache_entry(
+                                    latest_signals_by_junction.get(junction_id),
+                                    cache_entry,
+                                )
                     except Exception:
                         pass
                 
@@ -772,21 +1324,87 @@ def main() -> int:
                     continue
                 latest_latlon[str(vid)] = (lat, lon)
 
-            # Overlay GPS-based distances using reference trajectory (for dist_to_stopline)
+            # Overlay GPS-based distances and per-TLS signal context using the reference trajectory.
             if reference_trajectory and raw_veh_map:
                 for v in snapshot.vehicles:
                     raw = raw_veh_map.get(str(v.veh_id))
                     if raw and "latitude" in raw and "longitude" in raw:
-                        match = gps.match_gps_to_trajectory(
+                        match = _match_vehicle_to_reference_context(
                             float(raw["latitude"]),
                             float(raw["longitude"]),
                             reference_trajectory,
                             max_distance_m=3.0,
                         )
                         if match:
-                            dist_stop, dist_global, _ = match
+                            dist_stop = float(match.get("distance_to_stopline", v.dist_to_stopline))
+                            dist_global = float(match.get("global_distance", v.global_distance))
                             v.dist_to_stopline = dist_stop
                             v.global_distance = dist_global
+                            v.control_ref_dist = float(dist_stop)
+                            v.signal_ref_dist = float(dist_stop)
+
+                            upcoming_tls: List[Dict[str, object]] = []
+                            for tls_info in list(match.get("upcoming_tls") or []):
+                                raw_tl_id = _normalize_signal_id(tls_info.get("raw_tl_id"))
+                                if not raw_tl_id:
+                                    continue
+                                canonical_tl_id = _resolve_junction_id(raw_tl_id, junction_lookup) or raw_tl_id
+                                tl_meta = dict(junction_meta_by_id.get(str(canonical_tl_id)) or {})
+                                signal_ctx = dict(latest_signals_by_junction.get(str(canonical_tl_id)) or {})
+                                green_segments = _merge_green_segments(signal_ctx.get("green_segments_abs") or [])
+                                remaining_val = signal_ctx.get("remaining")
+                                tl_index = signal_ctx.get("tl_index")
+                                if tl_index is None:
+                                    tl_index = tl_meta.get("tl_index")
+                                conn_state = signal_ctx.get("conn_state") or tl_meta.get("conn_state_hint")
+                                upcoming_tls.append(
+                                    {
+                                        "tl_id": str(canonical_tl_id),
+                                        "tl_index": int(tl_index) if tl_index is not None else None,
+                                        "tl_dist": float(tls_info.get("tl_dist") or 0.0),
+                                        "conn_state": str(conn_state) if conn_state is not None else None,
+                                        "remaining": (
+                                            float(remaining_val) if remaining_val is not None else None
+                                        ),
+                                        "green_segments_abs": list(green_segments),
+                                    }
+                                )
+
+                            if upcoming_tls:
+                                first_tl = upcoming_tls[0]
+                                v.next_tl_id = str(first_tl.get("tl_id")) if first_tl.get("tl_id") is not None else None
+                                v.next_tl_index = (
+                                    int(first_tl.get("tl_index")) if first_tl.get("tl_index") is not None else None
+                                )
+                                v.next_tl_dist = (
+                                    float(first_tl.get("tl_dist")) if first_tl.get("tl_dist") is not None else None
+                                )
+                                v.next_tl_conn_state = (
+                                    str(first_tl.get("conn_state")) if first_tl.get("conn_state") is not None else None
+                                )
+                                v.next_tl_remaining = (
+                                    float(first_tl.get("remaining")) if first_tl.get("remaining") is not None else None
+                                )
+                                first_segments = first_tl.get("green_segments_abs") or []
+                                v.next_tl_green_segments_abs = list(first_segments) if first_segments else None
+                                v.upcoming_tls = upcoming_tls
+                                v.signal_ref_dist = float(v.next_tl_dist) if v.next_tl_dist is not None else float(dist_stop)
+                                tl_meta = dict(junction_meta_by_id.get(str(v.next_tl_id)) or {})
+                                signal_ctx = dict(latest_signals_by_junction.get(str(v.next_tl_id)) or {})
+                                locked_keep = signal_ctx.get("signal_locked_keep")
+                                if locked_keep is None:
+                                    locked_keep = tl_meta.get("signal_locked_keep")
+                                if locked_keep is not None:
+                                    v.signal_locked_keep = bool(locked_keep)
+                            else:
+                                next_tl_id = _normalize_signal_id(match.get("next_tl_id"))
+                                v.next_tl_id = next_tl_id
+                                v.next_tl_index = None
+                                v.next_tl_dist = float(dist_stop)
+                                v.next_tl_conn_state = None
+                                v.next_tl_remaining = None
+                                v.next_tl_green_segments_abs = None
+                                v.upcoming_tls = None
 
             # Optional vehicle filtering before ordering/control.
             if fixed_order_list:
@@ -815,6 +1433,7 @@ def main() -> int:
                 )[:max_vehicles]
 
             # Rebuild ordering (tail->head) before computing headways and running controller.
+            use_global_dist = False
             if fixed_order_list:
                 order_map = {str(vid): idx for idx, vid in enumerate(fixed_order_list)}
                 snapshot.vehicles = sorted(
@@ -843,7 +1462,12 @@ def main() -> int:
                 v.order_index = idx
                 if idx < len(snapshot.vehicles) - 1:
                     v_front = snapshot.vehicles[idx + 1]
-                    gap = float(v.dist_to_stopline) - float(v_front.dist_to_stopline)
+                    if use_global_dist:
+                        gap = float(getattr(v_front, "global_distance", 0.0)) - float(
+                            getattr(v, "global_distance", 0.0)
+                        )
+                    else:
+                        gap = float(v.dist_to_stopline) - float(v_front.dist_to_stopline)
                     v.front_gap = max(0.0, float(gap))
                     v.front_rel_speed = float(v_front.speed) - float(v.speed)
                 else:

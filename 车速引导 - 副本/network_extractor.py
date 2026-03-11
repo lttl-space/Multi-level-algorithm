@@ -124,6 +124,62 @@ class NetworkExtractor:
                 distances.append(float(dist))
         distances.sort()
         return distances
+
+    def _get_active_tls_logic(self, tl_id: str):
+        """Return the active TLS logic when possible, otherwise the first available logic."""
+        programs = traci.trafficlight.getAllProgramLogics(str(tl_id))
+        if not programs:
+            return None
+
+        active_program_id = None
+        try:
+            active_program_id = str(traci.trafficlight.getProgram(str(tl_id)))
+        except traci.exceptions.TraCIException:
+            active_program_id = None
+
+        if active_program_id:
+            for logic in programs:
+                if str(getattr(logic, "programID", "")) == active_program_id:
+                    return logic
+        return programs[0]
+
+    def _estimate_phase_progress(
+        self,
+        tl_id: str,
+        phases,
+        current_phase_index: int,
+    ) -> tuple[float, float, float]:
+        """Estimate current phase elapsed/remaining time without getSpentDuration()."""
+        phase_idx = max(0, min(int(current_phase_index), len(phases) - 1))
+        phase_duration = max(0.0, float(getattr(phases[phase_idx], "duration", 0.0) or 0.0))
+        sim_time = 0.0
+        try:
+            sim_time = float(traci.simulation.getTime())
+        except traci.exceptions.TraCIException:
+            sim_time = 0.0
+
+        remaining = 0.0
+        try:
+            remaining = max(0.0, float(traci.trafficlight.getNextSwitch(str(tl_id))) - float(sim_time))
+        except traci.exceptions.TraCIException:
+            self._stats["tls_next_switch_traci_error"] += 1
+            remaining = 0.0
+
+        if phase_duration <= 1e-6:
+            self._stats["tls_phase_duration_invalid"] += 1
+            return 0.0, float(remaining), 0.0
+
+        if remaining <= phase_duration + 1e-6:
+            elapsed = max(0.0, min(float(phase_duration), float(phase_duration) - float(remaining)))
+            return float(elapsed), float(remaining), 1.0
+
+        # Actuated or externally adjusted phases can expose a remaining time longer than
+        # the nominal phase duration. Keep a conservative low-confidence estimate instead
+        # of dropping to a hard default.
+        self._stats["tls_phase_progress_estimated"] += 1
+        clamped_remaining = min(float(remaining), float(phase_duration))
+        elapsed = max(0.0, float(phase_duration) - float(clamped_remaining))
+        return float(elapsed), float(remaining), 0.5
     
     def get_remaining_route(self, bus_id: str) -> list:
         """
@@ -146,12 +202,13 @@ class NetworkExtractor:
         """
 
         try:
-            program = traci.trafficlight.getAllProgramLogics(tl_id)
-            if not program:
+            logic = self._get_active_tls_logic(str(tl_id))
+            if logic is None:
                 return None
-
-            current_program = program[0]
-            phases = current_program.phases
+            phases = getattr(logic, "phases", None)
+            if not phases:
+                self._stats["tls_no_phases"] += 1
+                return None
 
             cycle_time = float(sum(p.duration for p in phases))
             if cycle_time <= 0:
@@ -189,8 +246,13 @@ class NetworkExtractor:
                 "cycle_time": float(cycle_time),
             }
 
-            current_phase_index = traci.trafficlight.getPhase(tl_id)
-            phase_elapsed = traci.trafficlight.getSpentDuration(tl_id)
+            current_phase_index = int(traci.trafficlight.getPhase(str(tl_id)))
+            current_phase_index = max(0, min(current_phase_index, len(phases) - 1))
+            phase_elapsed, _remaining, phase_confidence = self._estimate_phase_progress(
+                str(tl_id),
+                phases,
+                current_phase_index,
+            )
 
             phase_start = float(sum(phases[i].duration for i in range(current_phase_index)))
             current_phase_in_cycle = (phase_start + float(phase_elapsed)) % cycle_time
@@ -210,11 +272,10 @@ class NetworkExtractor:
 
             rotated_phase_in_cycle = (current_phase_in_cycle - offset_to_green_start) % cycle_time
 
-            return [cycle_time, float(green_ratio), float(rotated_phase_in_cycle), 1.0]
+            self._last_tls_quality[(str(tl_id), int(tl_index))]["phase_progress_confidence"] = float(phase_confidence)
+            return [cycle_time, float(green_ratio), float(rotated_phase_in_cycle), float(phase_confidence)]
 
         except traci.exceptions.TraCIException:
-            self._stats["tls_cycle_traci_error"] += 1
-
             self._stats["tls_cycle_traci_error"] += 1
             return None
 
@@ -233,11 +294,11 @@ class NetworkExtractor:
             - segments_abs: [(start_abs,end_abs), ...] 可能包含已过去的段（同一周期内），由上层过滤。
         """
         try:
-            program = traci.trafficlight.getAllProgramLogics(str(tl_id))
-            if not program:
+            logic = self._get_active_tls_logic(str(tl_id))
+            if logic is None:
                 self._stats["tls_segments_no_program"] += 1
                 return None
-            phases = program[0].phases
+            phases = getattr(logic, "phases", None)
             if not phases:
                 self._stats["tls_segments_no_phases"] += 1
                 return None
@@ -274,8 +335,8 @@ class NetworkExtractor:
 
             # Current time in cycle (phase 0 aligned).
             phase_idx = int(traci.trafficlight.getPhase(str(tl_id)))
-            spent = float(traci.trafficlight.getSpentDuration(str(tl_id)))
             phase_idx = max(0, min(phase_idx, len(phases) - 1))
+            spent, _remaining, _phase_confidence = self._estimate_phase_progress(str(tl_id), phases, phase_idx)
             phase_start = float(sum(float(phases[i].duration) for i in range(phase_idx)))
             t_in_cycle = (phase_start + spent) % cycle_time
 

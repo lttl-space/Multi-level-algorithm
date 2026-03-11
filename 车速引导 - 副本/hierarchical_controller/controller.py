@@ -6,6 +6,7 @@ Public API:
   controller = HierarchicalController()
   plan = controller.step_fleet(snapshot)
   plan = controller.step_joint(snapshot)
+  plan = controller.step_doc(snapshot)
 """
 
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ import bisect
 from .execution_level import apply_execution
 from .link_level import build_candidates_joint
 from .models import Plan, Snapshot
-from .network_level import plan_fleet_global, plan_network_global
+from .network_level import plan_fleet_global, plan_network_doc, plan_network_global
 
 
 @dataclass
@@ -85,8 +86,32 @@ class HierarchicalController:
         self._state.prev_plan_by_intersection[str(snapshot.intersection_id)] = plan
         return plan
 
+    def step_doc(self, snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> Plan:
+        """Run one document-style global optimization tick.
+
+        This mode automatically switches between:
+          - speed-dominant adjacent-headway control when TLS windows are non-binding
+          - signal-coupled global optimization when TLS windows are binding
+
+        All vehicles stay in one global headway objective. Only the signal
+        execution variables are conditionally activated by TLS binding.
+        """
+        snapshot.validate()
+
+        l1 = build_candidates_joint(snapshot)
+        spacetime_gaps = self._update_history_and_compute_gaps(snapshot)
+
+        if prev_plan is None:
+            prev_plan = self._state.prev_plan_by_intersection.get(str(snapshot.intersection_id))
+        plan = plan_network_doc(snapshot, l1, prev_plan=prev_plan, spacetime_gaps=spacetime_gaps)
+
+        plan, accel_cmds = apply_execution(snapshot, plan, prev_accel_cmds=self._state.prev_accel_cmds)
+        self._state.prev_accel_cmds = accel_cmds
+        self._state.prev_plan_by_intersection[str(snapshot.intersection_id)] = plan
+        return plan
+
     
-    def _update_history_and_compute_gaps(self, snapshot: Snapshot) -> List[float]:
+    def _update_history_and_compute_gaps(self, snapshot: Snapshot) -> List[Optional[float]]:
         """Update global trajectory history and compute space-time headways."""
         t_now = float(snapshot.t_now)
         # 1. Update History
@@ -105,7 +130,7 @@ class HierarchicalController:
 
         # 2. Compute Gaps (tail->head)
         # Vehicles[0] is tail, Vehicles[-1] is head.
-        gaps: List[float] = []
+        gaps: List[Optional[float]] = []
         n = len(snapshot.vehicles)
         if n < 2:
             return []

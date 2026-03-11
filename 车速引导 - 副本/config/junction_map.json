@@ -1,6 +1,38 @@
 {
-    "J4": "J4",
-    "J15": "J15",
-    "J21": "J21",
-    "J24": "J24"
+  "J4": {
+    "junction_id": "J4",
+    "aliases": [],
+    "spat_ids": [],
+    "traffic_signal_ids": [],
+    "tl_index": null,
+    "conn_state_hint": null,
+    "signal_locked_keep": false
+  },
+  "J15": {
+    "junction_id": "J15",
+    "aliases": [],
+    "spat_ids": [],
+    "traffic_signal_ids": [],
+    "tl_index": null,
+    "conn_state_hint": null,
+    "signal_locked_keep": false
+  },
+  "J21": {
+    "junction_id": "J21",
+    "aliases": [],
+    "spat_ids": [],
+    "traffic_signal_ids": [],
+    "tl_index": null,
+    "conn_state_hint": null,
+    "signal_locked_keep": false
+  },
+  "J24": {
+    "junction_id": "J24",
+    "aliases": [],
+    "spat_ids": [],
+    "traffic_signal_ids": [],
+    "tl_index": null,
+    "conn_state_hint": null,
+    "signal_locked_keep": false
+  }
 }

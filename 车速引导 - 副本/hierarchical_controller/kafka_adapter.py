@@ -27,7 +27,7 @@ from .models import ControllerConfig, SignalState, Snapshot, VehicleState, Signa
 @dataclass(frozen=True)
 class KafkaAdapterConfig:
     net_file: str
-    junction_map: Dict[str, str]  # e.g. {'c1': 'J4'}
+    junction_map: Dict[str, str]  # flattened external-id -> internal-junction lookup
     route_length: float = 0.0
     use_negative_dist_as_global: bool = True
     origin_edge_id: Optional[str] = None
