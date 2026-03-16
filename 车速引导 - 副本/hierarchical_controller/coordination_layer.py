@@ -5,11 +5,17 @@ from .models import Snapshot
 
 def adapt_weights(snapshot: Snapshot) -> Dict[str, float]:
     """Coordination layer: event-aware adaptive objective weights."""
+    # Adaptive baseline weights based on target headway.
+    # Smaller headway requires tighter control and faster response.
+    H_target = float(getattr(snapshot.config, 'H_target', 120.0))
+    headway_factor = max(0.5, min(2.0, 120.0 / H_target))  # 45s→2.67, 120s→1.0, 180s→0.67
+    
     # Baseline weights (normal condition).
-    w_align = 0.8
-    w_balance = 1.2
-    w_signal = 0.2
-    w_dwell = 0.02
+    # Note: signal weight is applied to (delta_t)^2, so effective weight is lower.
+    w_align = 0.8 * headway_factor  # Increase alignment pressure for small headways
+    w_balance = 1.2 * headway_factor  # Stronger equalization for tight spacing
+    w_signal = 0.08 * headway_factor  # Scaled for squared penalty (equivalent to ~0.8 for linear)
+    w_dwell = 0.02 * headway_factor
     w_exec = 0.4
     w_jerk = 0.1
     w_effort = 1.0
@@ -30,8 +36,8 @@ def adapt_weights(snapshot: Snapshot) -> Dict[str, float]:
             # Delay events usually amplify bunching; increase headway-recovery pressure.
             w_align *= 1.0 + 0.50 * ratio
             w_balance *= 1.0 + 0.40 * ratio
-            # Allow more signal intervention for recovery.
-            w_signal *= 1.0 + 0.30 * ratio
+            # Allow more signal intervention for recovery (scaled for squared penalty).
+            w_signal *= 1.0 + 0.60 * ratio
             w_dwell *= 1.0 + 0.20 * ratio
             if sev >= 10.0:
                 severe_count += 1
@@ -43,7 +49,8 @@ def adapt_weights(snapshot: Snapshot) -> Dict[str, float]:
             # Under speed bottleneck, relax strict equalization and prioritize feasibility.
             w_align *= 1.0 - 0.35 * ratio
             w_balance *= 1.0 - 0.20 * ratio
-            w_signal *= 1.0 + 0.40 * ratio
+            # Increase signal intervention to help vehicles pass bottlenecks efficiently.
+            w_signal *= 1.0 + 0.80 * ratio
             w_exec *= 1.0 + 0.15 * ratio
             if vmax_evt < 5.0:
                 severe_count += 1

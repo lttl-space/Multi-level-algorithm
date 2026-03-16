@@ -1,0 +1,26 @@
+{
+  "topic": "vehicle_control_plans",
+  "data": {
+    "timestamp": 1766564151078.0,
+    "per_vehicle": [
+      {
+        "veh_id": "210",
+        "Acc_time": 3.2,
+        "target_speed": 6.0,
+        "extra_dwell_cmd": 0.0
+      },
+      {
+        "veh_id": "150",
+        "Acc_time": 2.1,
+        "target_speed": 7.5,
+        "extra_dwell_cmd": 2.5
+      },
+      {
+        "veh_id": "230",
+        "Acc_time": 1.6,
+        "target_speed": 8.0,
+        "extra_dwell_cmd": 0.0
+      }
+    ]
+  }
+}

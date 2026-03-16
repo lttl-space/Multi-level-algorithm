@@ -39,6 +39,10 @@ class KafkaAdapterConfig:
     # Helper to map external signal ID to the SUMO junction ID
     fixed_vehicle_order: Optional[List[str]] = None # List of IDs [Tail, ..., Head]
     order_by_id: bool = False
+    reference_trajectory: Optional[List[Dict[str, Any]]] = None  # For inferring vehicle order from GPS
+    # Data freshness validation
+    max_data_age_seconds: float = 30.0  # Maximum age of input data before considered stale
+    enable_timeout_check: bool = True   # Enable/disable timeout validation
     
 class KafkaStateAdapter:
     """Adapts Kafka JSON messages to internal Snapshot."""
@@ -86,7 +90,16 @@ class KafkaStateAdapter:
         # Prefer message timestamps (ms or s), fallback to system time.
         t_now = self._extract_timestamp(participants_data, signal_data)
         
-        # 2. Parse Signal
+        # 2. Data Timeout Check (P1 improvement)
+        if self.adapter_cfg.enable_timeout_check:
+            current_time = time.time()
+            data_age = current_time - t_now
+            
+            if data_age > self.adapter_cfg.max_data_age_seconds:
+                print(f"[WARNING] 数据超时：当前时间={current_time:.1f}, 数据时间={t_now:.1f}, 超时={data_age:.1f}s (阈值：{self.adapter_cfg.max_data_age_seconds:.1f}s)")
+                # Continue processing but log warning. In production, could raise exception or return None.
+        
+        # 3. Parse Signal
         # We need the intersection ID to filter relevant signal info
         # output signal state
         if signal_data and "intersections" in signal_data:
@@ -95,10 +108,13 @@ class KafkaStateAdapter:
             # Use intersectionID found in SPAT if it matches
             found_id = signal_data.get("intersections", [{}])[0].get("intersectionId", {}).get("id")
             if found_id:
-                intersection_id = str(found_id)
+                mapped = self.adapter_cfg.junction_map.get(str(found_id))
+                intersection_id = str(mapped if mapped is not None else found_id)
         else:
             signal = self._parse_signal(signal_data, t_now)
-            intersection_id = signal_data.get("trafficSignalId", "UNKNOWN")
+            raw_signal_id = signal_data.get("trafficSignalId", "UNKNOWN")
+            mapped = self.adapter_cfg.junction_map.get(str(raw_signal_id))
+            intersection_id = str(mapped if mapped is not None else raw_signal_id)
         
         # 3. Parse Vehicles
         target_junction_id = self.adapter_cfg.junction_map.get(str(intersection_id))
@@ -250,6 +266,37 @@ class KafkaStateAdapter:
                     return float(header.get("timestamp"))
                 except Exception:
                     pass
+            trajectories = obj.get("participantTrajectories")
+            if isinstance(trajectories, list):
+                group_candidates: List[float] = []
+                vehicle_candidates: List[float] = []
+                for group in trajectories:
+                    if not isinstance(group, dict):
+                        continue
+                    try:
+                        group_ts = float(group.get("timestamp"))
+                    except Exception:
+                        group_ts = None
+                    if group_ts is not None:
+                        group_candidates.append(float(group_ts))
+                    values = group.get("value", [])
+                    if not isinstance(values, list):
+                        continue
+                    for vehicle in values:
+                        if not isinstance(vehicle, dict):
+                            continue
+                        for key in ("timestamp", "globalTimeStamp", "ts", "time"):
+                            try:
+                                vehicle_ts = float(vehicle.get(key))
+                            except Exception:
+                                vehicle_ts = None
+                            if vehicle_ts is not None:
+                                vehicle_candidates.append(float(vehicle_ts))
+                                break
+                if group_candidates:
+                    return float(max(group_candidates))
+                if vehicle_candidates:
+                    return float(max(vehicle_candidates))
             return None
 
         ts = _pick_ts(participants_data) or _pick_ts(signal_data)
@@ -317,6 +364,7 @@ class KafkaStateAdapter:
                     # Dwell / Stop Detection (Station Aware)
                     at_stop = False
                     dwell = 0.0
+                    pending_stop_remaining = 0.0
                     track = self._tracks.get(str(v_id))
                     
                     if track:
@@ -330,17 +378,37 @@ class KafkaStateAdapter:
                         if speed_mps < 0.2 and is_near_station:
                             if track.stop_start_time is None:
                                 track.stop_start_time = float(t_now)
-                            dwell =  max(0.0, float(t_now) - float(track.stop_start_time))
+                            dwell = max(0.0, float(t_now) - float(track.stop_start_time))
                             at_stop = True
+                            
+                            # Calculate pending_stop_remaining_s
+                            # Use configured average dwell time per station, or default
+                            station_id = self._get_current_station_id(lat, lon)
+                            avg_dwell = self._get_station_avg_dwell(station_id)
+                            pending_stop_remaining = max(0.0, avg_dwell - dwell)
                         else:
                             # Reset if moving OR left station area
                             track.stop_start_time = None
                     
+                    # Initialize or update vehicle track for acceleration calculation
+                    if v_id not in self._tracks:
+                        self._tracks[v_id] = VehicleTrack()
+                    
+                    track = self._tracks[v_id]
+                    
+                    # Add current point to trajectory history
+                    track.add_point(float(t_now), speed_mps, global_dist)
+                    
+                    # Compute acceleration from trajectory if not available from sensor
                     lon_acc = v_data.get("lonAcc", None)
                     try:
                         accel_mps2 = float(lon_acc) if lon_acc is not None else None
                     except Exception:
                         accel_mps2 = None
+                    
+                    # Use trajectory-based acceleration if sensor data unavailable
+                    if accel_mps2 is None:
+                        accel_mps2 = track.compute_acceleration(float(t_now), speed_mps)
 
                     vehicles.append(VehicleState(
                         veh_id=v_id,
@@ -352,15 +420,25 @@ class KafkaStateAdapter:
                         dwell_elapsed=dwell,
                         front_gap=None,
                         front_rel_speed=None,
-                        global_distance=global_dist
+                        pending_stop_duration=pending_stop_remaining,
+                        global_distance=global_dist,
+                        lat=lat,
+                        lon=lon
                     ))
                 except Exception as e:
                     # Skip malformed vehicle
                     continue
         
         # Sort vehicles
+        # Priority: 1) Reference trajectory matching, 2) Fixed order, 3) Order by ID, 4) Default distance sort
+        
+        # Get fixed_vehicle_order from config
         fixed_order = self.adapter_cfg.fixed_vehicle_order
-        if fixed_order:
+        
+        # Try reference trajectory matching first
+        if self.adapter_cfg.reference_trajectory and len(self.adapter_cfg.reference_trajectory) > 0:
+            vehicles = self._infer_order_from_reference_trajectory(vehicles, t_now)
+        elif fixed_order:
             # Fixed Order Sort: Tail (index 0) -> Head (index N)
             # The list provided in config is [Tail, ..., Head].
             # We filter out vehicles not in the list (or append them at end? User said fixed order is known)
@@ -391,25 +469,28 @@ class KafkaStateAdapter:
             # So v[0] is furthest (Tail), v[-1] is closest (Head).
             vehicles.sort(key=lambda x: x.dist_to_stopline, reverse=True)
         
-        for i in range(len(vehicles)):
-            v = vehicles[i]
-            v.order_index = i
-            
-            # Calculate gap to the vehicle in front (i+1)
-            if i < len(vehicles) - 1 and not bool(self.adapter_cfg.order_by_id):
-                v_front = vehicles[i+1]
-                # Dist is to stopline. v is further, v_front is closer.
-                # Gap = v.dist - v_front.dist (positive value)
-                # Note: This is center-to-center approx if we ignore length.
-                gap = v.dist_to_stopline - v_front.dist_to_stopline
-                v.front_gap = max(0.0, gap)
+        # Assign order_index if not already set by trajectory matching
+        has_trajectory_order = self.adapter_cfg.reference_trajectory and len(self.adapter_cfg.reference_trajectory) > 0
+        if not has_trajectory_order:
+            for i in range(len(vehicles)):
+                v = vehicles[i]
+                v.order_index = i
                 
-                # Relative speed = v_front.speed - v.speed
-                v.front_rel_speed = v_front.speed - v.speed
-            else:
-                # Leading vehicle (Head)
-                v.front_gap = None
-                v.front_rel_speed = None
+                # Calculate gap to the vehicle in front (i+1)
+                if i < len(vehicles) - 1 and not bool(self.adapter_cfg.order_by_id):
+                    v_front = vehicles[i+1]
+                    # Dist is to stopline. v is further, v_front is closer.
+                    # Gap = v.dist - v_front.dist (positive value)
+                    # Note: This is center-to-center approx if we ignore length.
+                    gap = v.dist_to_stopline - v_front.dist_to_stopline
+                    v.front_gap = max(0.0, gap)
+                    
+                    # Relative speed = v_front.speed - v.speed
+                    v.front_rel_speed = v_front.speed - v.speed
+                else:
+                    # Leading vehicle (Head)
+                    v.front_gap = None
+                    v.front_rel_speed = None
             
         return vehicles
 
@@ -437,6 +518,56 @@ class KafkaStateAdapter:
             if dist <= float(radius):
                 return True
         return False
+    
+    def _get_current_station_id(self, lat: float, lon: float) -> Optional[str]:
+        """
+        Get the station ID for the current GPS location.
+        
+        Args:
+            lat: Vehicle latitude
+            lon: Vehicle longitude
+        
+        Returns:
+            Station ID if near a station, None otherwise
+        """
+        if not self.adapter_cfg.station_gps:
+            return None
+        
+        for station_id, info in self.adapter_cfg.station_gps.items():
+            s_lat = info.get("lat")
+            s_lon = info.get("lon")
+            radius = info.get("radius", 15.0)
+            if s_lat is None or s_lon is None:
+                continue
+            dist = self._haversine_m(lat, lon, float(s_lat), float(s_lon))
+            if dist <= float(radius):
+                return str(station_id)
+        
+        return None
+    
+    def _get_station_avg_dwell(self, station_id: Optional[str]) -> float:
+        """
+        Get the average dwell time for a station.
+        
+        Args:
+            station_id: Station identifier
+        
+        Returns:
+            Average dwell time in seconds (default 20s if not configured)
+        """
+        if station_id is None or not self.adapter_cfg.station_gps:
+            return 20.0  # Default dwell time
+        
+        info = self.adapter_cfg.station_gps.get(station_id)
+        if info is None:
+            return 20.0
+        
+        # Support avg_dwell field in station config
+        avg_dwell = info.get("avg_dwell")
+        if avg_dwell is not None:
+            return float(avg_dwell)
+        
+        return 20.0  # Default
 
     @staticmethod
     def _veh_id_sort_key(v: VehicleState):
@@ -445,6 +576,71 @@ class KafkaStateAdapter:
             return (0, int(vid))
         except Exception:
             return (1, vid)
+
+    def _infer_order_from_reference_trajectory(
+        self, vehicles: List[VehicleState], t_now: float
+    ) -> List[VehicleState]:
+        """
+        Infer vehicle order_index from reference trajectory matching.
+        
+        Args:
+            vehicles: List of vehicles with GPS coordinates
+            t_now: Current timestamp
+        
+        Returns:
+            Vehicles with updated order_index based on trajectory matching
+        """
+        ref_traj = self.adapter_cfg.reference_trajectory
+        if not ref_traj or len(ref_traj) == 0:
+            return vehicles
+        
+        # Match each vehicle to reference trajectory
+        vehicle_matches = []
+        unmatched_vehicles = []
+        
+        for veh in vehicles:
+            best_match = None
+            best_dist = float('inf')
+            best_order = 0
+            
+            for traj_point in ref_traj:
+                # Support both dict and object-like structures
+                if isinstance(traj_point, dict):
+                    traj_lat = float(traj_point.get('latitude', 0.0))
+                    traj_lon = float(traj_point.get('longitude', 0.0))
+                    traj_order = int(traj_point.get('order_index', 0))
+                else:
+                    # Assume object with attributes
+                    traj_lat = float(getattr(traj_point, 'latitude', 0.0))
+                    traj_lon = float(getattr(traj_point, 'longitude', 0.0))
+                    traj_order = int(getattr(traj_point, 'order_index', 0))
+                
+                dist = self._haversine_m(veh.lat, veh.lon, traj_lat, traj_lon)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_match = traj_point
+                    best_order = traj_order
+            
+            # Match threshold: 50 meters
+            if best_match and best_dist < 50.0:
+                vehicle_matches.append((veh, best_order, best_dist))
+            else:
+                unmatched_vehicles.append(veh)
+        
+        # Sort matched vehicles by trajectory order
+        vehicle_matches.sort(key=lambda x: x[1])
+        
+        # Assign order_index based on trajectory position
+        for new_order, (veh, traj_order, dist) in enumerate(vehicle_matches):
+            veh.order_index = new_order
+        
+        # Append unmatched vehicles at the end
+        for i, veh in enumerate(unmatched_vehicles):
+            veh.order_index = len(vehicle_matches) + i
+        
+        # Return all vehicles in order
+        sorted_vehicles = [v for v, _, _ in vehicle_matches] + unmatched_vehicles
+        return sorted_vehicles
 
     def _map_match(
         self, lon: float, lat: float, target_junction: Optional[str]
@@ -646,47 +842,98 @@ class KafkaStateAdapter:
 
 @dataclass
 class VehicleTrack:
-    last_edge_id: str
-    last_pos: float
-    last_time: float
-    last_x: float
-    last_y: float
-    cum_dist: float
-    base_offset: float
-    stop_start_time: Optional[float] = None
+    def __init__(self):
+        self.last_edge_id: Optional[str] = None
+        self.last_pos: float = 0.0
+        self.last_time: float = 0.0
+        self.last_x: float = 0.0
+        self.last_y: float = 0.0
+        self.cum_dist: float = 0.0
+        self.base_offset: float = 0.0
+        self.stop_start_time: Optional[float] = None
+        # History for acceleration calculation (last N points)
+        self.history: List[Tuple[float, float, float]] = []  # (time, speed, cum_dist)
+        self.max_history = 10  # Keep last 10 points
+    
+    def add_point(self, t: float, speed: float, cum_dist: float):
+        """Add a trajectory point for acceleration calculation."""
+        self.history.append((t, speed, cum_dist))
+        if len(self.history) > self.max_history:
+            self.history.pop(0)
+    
+    def compute_acceleration(self, current_time: float, current_speed: float) -> float:
+        """
+        Compute acceleration from recent trajectory points.
+        
+        Uses linear regression on speed-time pairs from recent history.
+        Returns acceleration in m/s^2, or 0.0 if insufficient data.
+        """
+        if len(self.history) < 2:
+            return 0.0
+        
+        # Use last 5 points for stability
+        recent = self.history[-min(5, len(self.history)):]
+        
+        # Simple finite difference: (v_current - v_oldest) / (t_current - t_oldest)
+        t_old, v_old, _ = recent[0]
+        t_curr = current_time
+        v_curr = current_speed
+        
+        dt = t_curr - t_old
+        if dt < 0.5:  # Need at least 0.5s for stable calculation
+            return 0.0
+        
+        dv = v_curr - v_old
+        accel = dv / dt
+        
+        # Sanity check: typical bus acceleration is -2.0 to 2.0 m/s^2
+        accel = max(-3.0, min(3.0, accel))
+        
+        return accel
 
 
 def convert_plan_to_control_data(
     plan: Plan, 
-    traffic_light_id: int = 0
+    traffic_light_id: int = 0,
+    intersection_id: Optional[str] = None,
+    timestamp_ms: Optional[int] = None,
+    action: Optional[str] = None,
+    delta_t: Optional[float] = None,
+    msg_cnt: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Format internal Plan to 'gq_signal_control_data' protocol.
     """
     cmd = plan.signal_action
+    cmd_action = str(action if action is not None else cmd.action)
     
     # Map action/delta_t to integer seconds
     # Protocol: "controlTime": integer seconds, positive=extend, negative=shorten.
     control_time = 0
     try:
-        delta_t = max(0.0, float(cmd.delta_t))
+        delta_t_value = max(0.0, float(delta_t if delta_t is not None else cmd.delta_t))
     except Exception:
-        delta_t = 0.0
+        delta_t_value = 0.0
 
     # Keep sub-second non-zero commands effective at protocol level.
-    delta_seconds = int(round(float(delta_t)))
-    if float(delta_t) > 0.0 and delta_seconds <= 0:
+    delta_seconds = int(round(float(delta_t_value)))
+    if float(delta_t_value) > 0.0 and delta_seconds <= 0:
         delta_seconds = 1
 
-    if cmd.action == "GREEN_EXTEND":
+    if cmd_action == "GREEN_EXTEND":
         control_time = int(delta_seconds)
-    elif cmd.action == "GREEN_CALLBACK":
+    elif cmd_action == "GREEN_CALLBACK":
         control_time = -int(delta_seconds)
-    
+
+    if timestamp_ms is None:
+        timestamp_ms = int(time.time() * 1000)
+    if msg_cnt is None:
+        msg_cnt = int(time.time())
+
     return {
-        "timestamp": int(time.time() * 1000),
-        "msgCnt": int(time.time()), # Simple counter
-        "intersectionId": str(plan.intersection_id),
+        "timestamp": int(timestamp_ms),
+        "msgCnt": int(msg_cnt),
+        "intersectionId": str(intersection_id if intersection_id is not None else plan.intersection_id),
         "trafficLightId": int(traffic_light_id), # Need correct phase ID
         "controlTime": int(control_time)
     }

@@ -43,6 +43,13 @@ class NetworkExtractor:
         # 最近一次为每辆车提取的元信息（便于仿真脚本做在线诊断）
         self._last_bus_meta: dict[str, dict] = {}
         self._last_tls_quality: dict[tuple[str, int], dict] = {}
+        # 按仿真步清空的轻量缓存，减少重复 TraCI 调用。
+        self._step_key: float | None = None
+        self._active_tls_logic_cache: dict[str, object] = {}
+        self._tls_cycle_info_cache: dict[tuple[str, int], list | None] = {}
+        self._green_segments_cache: dict[tuple[str, int, float], tuple[float, list[tuple[float, float]]] | None] = {}
+        self._driving_distance_cache: dict[tuple[str, str, float], float | None] = {}
+        self._route_end_cache: dict[str, str] = {}
 
     def get_stats(self) -> dict:
         """返回提取器的数据质量统计。"""
@@ -52,24 +59,47 @@ class NetworkExtractor:
         """返回最近一次为 bus_id 计算的元信息（若不存在则为 None）。"""
         return self._last_bus_meta.get(bus_id)
 
+    def begin_step(self, sim_time: float | None = None) -> None:
+        """Reset per-step caches when simulation time advances."""
+        step_key = None if sim_time is None else round(float(sim_time), 3)
+        if step_key == self._step_key:
+            return
+        self._step_key = step_key
+        self._active_tls_logic_cache.clear()
+        self._tls_cycle_info_cache.clear()
+        self._green_segments_cache.clear()
+        self._driving_distance_cache.clear()
+        self._route_end_cache.clear()
+
     def _get_route_end_edge(self, bus_id: str) -> str:
         """获取车辆当前路线的末端 edge（优先用车辆自身 route）。"""
+        cached = self._route_end_cache.get(str(bus_id))
+        if cached is not None:
+            return str(cached)
         try:
             route = traci.vehicle.getRoute(bus_id)
             if route:
-                return str(route[-1])
+                result = str(route[-1])
+                self._route_end_cache[str(bus_id)] = result
+                return result
         except traci.exceptions.TraCIException:
             pass
-        return str(self.bus_route_edges[-1]) if self.bus_route_edges else ""
+        result = str(self.bus_route_edges[-1]) if self.bus_route_edges else ""
+        self._route_end_cache[str(bus_id)] = result
+        return result
 
     def _get_driving_distance(self, bus_id: str, edge_id: str, pos: float, log_error: bool = True) -> float | None:
         """
         返回从车辆当前位置到 (edge_id, pos) 的行驶距离（沿当前路线），不可达返回 None。
         """
+        cache_key = (str(bus_id), str(edge_id), round(float(pos), 2))
+        if cache_key in self._driving_distance_cache:
+            return self._driving_distance_cache[cache_key]
         try:
             if not hasattr(traci.vehicle, "getDrivingDistance"):
                 if log_error:
                     self._stats["driving_distance_api_missing"] += 1
+                self._driving_distance_cache[cache_key] = None
                 return None
             dist = traci.vehicle.getDrivingDistance(bus_id, edge_id, float(pos), 0)
             dist = float(dist)
@@ -77,11 +107,14 @@ class NetworkExtractor:
             if dist < 0:
                 if log_error:
                     self._stats["driving_distance_negative"] += 1
+                self._driving_distance_cache[cache_key] = None
                 return None
+            self._driving_distance_cache[cache_key] = dist
             return dist
         except traci.exceptions.TraCIException:
             if log_error:
                 self._stats["driving_distance_traci_error"] += 1
+            self._driving_distance_cache[cache_key] = None
             return None
         
     def _get_edge_length(self, edge_id: str) -> float:
@@ -127,8 +160,12 @@ class NetworkExtractor:
 
     def _get_active_tls_logic(self, tl_id: str):
         """Return the active TLS logic when possible, otherwise the first available logic."""
+        tl_key = str(tl_id)
+        if tl_key in self._active_tls_logic_cache:
+            return self._active_tls_logic_cache[tl_key]
         programs = traci.trafficlight.getAllProgramLogics(str(tl_id))
         if not programs:
+            self._active_tls_logic_cache[tl_key] = None
             return None
 
         active_program_id = None
@@ -140,7 +177,9 @@ class NetworkExtractor:
         if active_program_id:
             for logic in programs:
                 if str(getattr(logic, "programID", "")) == active_program_id:
+                    self._active_tls_logic_cache[tl_key] = logic
                     return logic
+        self._active_tls_logic_cache[tl_key] = programs[0]
         return programs[0]
 
     def _estimate_phase_progress(
@@ -200,19 +239,26 @@ class NetworkExtractor:
         获取单个信号灯的周期信息
         Returns: [周期, 绿信比, 当前相位秒数, 置信度] 或 None
         """
+        cache_key = (str(tl_id), int(tl_index))
+        if cache_key in self._tls_cycle_info_cache:
+            cached = self._tls_cycle_info_cache[cache_key]
+            return list(cached) if cached is not None else None
 
         try:
             logic = self._get_active_tls_logic(str(tl_id))
             if logic is None:
+                self._tls_cycle_info_cache[cache_key] = None
                 return None
             phases = getattr(logic, "phases", None)
             if not phases:
                 self._stats["tls_no_phases"] += 1
+                self._tls_cycle_info_cache[cache_key] = None
                 return None
 
             cycle_time = float(sum(p.duration for p in phases))
             if cycle_time <= 0:
                 self._stats["tls_cycle_invalid"] += 1
+                self._tls_cycle_info_cache[cache_key] = None
                 return None
 
             # 仅统计“车辆将要通过的连接(tl_index)”上的绿灯比例，避免把其他方向的绿算进去
@@ -273,10 +319,13 @@ class NetworkExtractor:
             rotated_phase_in_cycle = (current_phase_in_cycle - offset_to_green_start) % cycle_time
 
             self._last_tls_quality[(str(tl_id), int(tl_index))]["phase_progress_confidence"] = float(phase_confidence)
-            return [cycle_time, float(green_ratio), float(rotated_phase_in_cycle), float(phase_confidence)]
+            result = [cycle_time, float(green_ratio), float(rotated_phase_in_cycle), float(phase_confidence)]
+            self._tls_cycle_info_cache[cache_key] = list(result)
+            return result
 
         except traci.exceptions.TraCIException:
             self._stats["tls_cycle_traci_error"] += 1
+            self._tls_cycle_info_cache[cache_key] = None
             return None
 
     def get_green_segments_abs(self, tl_id: str, tl_index: int, t_now: float) -> tuple[float, list[tuple[float, float]]] | None:
@@ -293,19 +342,29 @@ class NetworkExtractor:
             - cycle_time: 周期秒数
             - segments_abs: [(start_abs,end_abs), ...] 可能包含已过去的段（同一周期内），由上层过滤。
         """
+        cache_key = (str(tl_id), int(tl_index), round(float(t_now), 3))
+        if cache_key in self._green_segments_cache:
+            cached = self._green_segments_cache[cache_key]
+            if cached is None:
+                return None
+            cycle_time, segments_abs = cached
+            return float(cycle_time), list(segments_abs)
         try:
             logic = self._get_active_tls_logic(str(tl_id))
             if logic is None:
                 self._stats["tls_segments_no_program"] += 1
+                self._green_segments_cache[cache_key] = None
                 return None
             phases = getattr(logic, "phases", None)
             if not phases:
                 self._stats["tls_segments_no_phases"] += 1
+                self._green_segments_cache[cache_key] = None
                 return None
 
             cycle_time = float(sum(float(p.duration) for p in phases))
             if cycle_time <= 1e-6:
                 self._stats["tls_segments_cycle_invalid"] += 1
+                self._green_segments_cache[cache_key] = None
                 return None
 
             def _is_green(state: str) -> bool:
@@ -331,6 +390,7 @@ class NetworkExtractor:
 
             if not segments_cycle:
                 self._stats["tls_segments_no_green"] += 1
+                self._green_segments_cache[cache_key] = None
                 return None
 
             # Current time in cycle (phase 0 aligned).
@@ -342,9 +402,12 @@ class NetworkExtractor:
 
             cycle_start_abs = float(t_now) - float(t_in_cycle)
             segments_abs = [(cycle_start_abs + a, cycle_start_abs + b) for a, b in segments_cycle if b > a + 1e-9]
-            return float(cycle_time), segments_abs
+            result = (float(cycle_time), segments_abs)
+            self._green_segments_cache[cache_key] = result
+            return float(cycle_time), list(segments_abs)
         except Exception:
             self._stats["tls_segments_traci_error"] += 1
+            self._green_segments_cache[cache_key] = None
             return None
     
     def get_traffic_light_info(self, bus_id: str) -> list:
@@ -517,6 +580,10 @@ class NetworkExtractor:
         speed_list = []
         tl_info_list = []
         tl_id_list = []
+        try:
+            self.begin_step(float(traci.simulation.getTime()))
+        except traci.exceptions.TraCIException:
+            self.begin_step(None)
         
         for bus_id in bus_ids:
             try:

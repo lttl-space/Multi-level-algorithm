@@ -20,28 +20,45 @@ def _plan_to_control_frame_output(
 ) -> Dict[str, Any]:
     # Map Plan -> user-facing control_frame_output.json shape (global mode).
     # Notes:
-    # - global core plan.signal_action is always KEEP; if plan.debug contains per_vehicle_signal_request,
-    #   pick the highest-priority request as an example output for V2I.
+    # - If doc mode exposes a per-TLS vector, pick the most impactful TLS action as an example V2I output.
+    # - Otherwise, if plan.debug contains per_vehicle_signal_request, pick the highest-priority request.
     signal_request = None
     try:
         dbg = getattr(plan, "debug", None) or {}
-        reqs = dbg.get("per_vehicle_signal_request") or {}
-        if isinstance(reqs, dict) and reqs:
-            best = None
-            for _veh_id, req in reqs.items():
+        doc_global_signal = dict(dbg.get("doc_global_signal") or {})
+        tls_vector = dict(doc_global_signal.get("tls_vector") or {})
+        best_req = None
+        if tls_vector:
+            for tl_id, req in tls_vector.items():
                 if not isinstance(req, dict):
                     continue
-                score = float(req.get("priority_score", 0.0) or 0.0)
-                if best is None or score > float(best[0]):
-                    best = (score, req)
-            if best is not None:
-                req = dict(best[1])
-                signal_request = {
-                    "intersection_id": str(req.get("tl_id") or ""),
-                    "action": str(req.get("action") or "KEEP"),
-                    "param_delta_t": float(req.get("delta_t") or 0.0),
-                    "priority_level": 1,
-                }
+                score = (
+                    int(req.get("vehicle_count") or 0),
+                    float(req.get("delta_t") or 0.0),
+                    float(req.get("signal_gain") or 0.0),
+                )
+                if best_req is None or tuple(score) > tuple(best_req[0]):
+                    best_req = (score, {"tl_id": tl_id, **dict(req)})
+        if best_req is None:
+            reqs = dbg.get("per_vehicle_signal_request") or {}
+            if isinstance(reqs, dict) and reqs:
+                for _veh_id, req in reqs.items():
+                    if not isinstance(req, dict):
+                        continue
+                    score = (
+                        float(req.get("priority_score", 0.0) or 0.0),
+                        float(req.get("delta_t", 0.0) or 0.0),
+                    )
+                    if best_req is None or tuple(score) > tuple(best_req[0]):
+                        best_req = (score, req)
+        if best_req is not None:
+            req = dict(best_req[1])
+            signal_request = {
+                "intersection_id": str(req.get("tl_id") or ""),
+                "action": str(req.get("action") or "KEEP"),
+                "param_delta_t": float(req.get("delta_t") or 0.0),
+                "priority_level": 1,
+            }
     except Exception:
         signal_request = None
 

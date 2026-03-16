@@ -818,6 +818,30 @@ def main():
         sample_per_window=max(1, min(int(args.joint_sample_per_window), int(hierarchical_config.sample_per_window))),
         horizon_cycles=max(1, min(2, int(hierarchical_config.horizon_cycles))),
     )
+    doc_signal_activation_distance = float(
+        max(
+            float(args.tl_control_distance),
+            float(args.max_speed)
+            * max(
+                float(args.control_time) + float(delta_t_max),
+                0.5 * float(args.expected_headway),
+                float(args.h_min),
+            ),
+        )
+    )
+
+    def _tls_control_distance_for_mode(mode: str) -> float:
+        if str(mode) == "global_doc":
+            return float(doc_signal_activation_distance)
+        return float(args.tl_control_distance)
+
+    def _tls_control_min_interval_for_mode(mode: str) -> float:
+        if str(mode) == "global_doc":
+            return float(max(float(args.step_length), min(float(args.tl_control_min_interval), 0.5)))
+        return float(args.tl_control_min_interval)
+
+    effective_tl_control_distance = float(_tls_control_distance_for_mode(control_mode))
+    effective_tl_control_min_interval = float(_tls_control_min_interval_for_mode(control_mode))
 
     # Persist run configuration for reproducibility/debugging.
     try:
@@ -830,6 +854,9 @@ def main():
                 "computed": {
                     "delta_t_max": float(delta_t_max),
                     "tl_control_enabled": not bool(args.no_tl_control),
+                    "doc_signal_activation_distance": float(doc_signal_activation_distance),
+                    "effective_tl_control_distance": float(effective_tl_control_distance),
+                    "effective_tl_control_min_interval": float(effective_tl_control_min_interval),
                 },
                 "paths": {
                     "sumocfg_path": str(sumocfg_path),
@@ -911,6 +938,9 @@ def main():
     def _is_green_char(ch: str) -> bool:
         return str(ch) in ("g", "G")
 
+    predicted_green_cache_step: Optional[float] = None
+    predicted_green_cache: Dict[Tuple[str, int, int], Tuple[Optional[str], float, List[Tuple[float, float]]]] = {}
+
     def _predict_green_segments_from_now(
         tl_id: str, tl_index: int, t_now: float
     ) -> Tuple[Optional[str], float, List[Tuple[float, float]]]:
@@ -921,6 +951,18 @@ def main():
             - segments_abs are absolute-time intervals [start,end] for which this connection is green,
               computed by walking the current program phases from the current phase onward.
         """
+        nonlocal predicted_green_cache_step, predicted_green_cache
+        step_key = round(float(t_now), 3)
+        if predicted_green_cache_step != step_key:
+            predicted_green_cache_step = step_key
+            predicted_green_cache = {}
+        cycles = max(1, int(getattr(args, "horizon_cycles", 3) or 3))
+        cache_key = (str(tl_id), int(tl_index), int(cycles))
+        cached = predicted_green_cache.get(cache_key)
+        if cached is not None:
+            conn_state, remaining, green_segs = cached
+            return conn_state, float(remaining), list(green_segs)
+
         try:
             state = traci.trafficlight.getRedYellowGreenState(str(tl_id))
         except Exception:
@@ -991,6 +1033,7 @@ def main():
             else:
                 merged.append((float(a), float(b)))
 
+        predicted_green_cache[cache_key] = (conn_state, float(remaining), list(merged))
         return conn_state, float(remaining), merged
 
     def _decide_tls_micro_adjust_for_bus(
@@ -1086,6 +1129,64 @@ def main():
         if dt > 0.1:
             return "GREEN_CALLBACK", float(dt), diag
         diag["skip_reason"] = "callback_not_feasible"
+        return "KEEP", 0.0, diag
+
+    def _refine_planned_tls_request(
+        *,
+        bus_id: str,
+        tl_id: str,
+        tl_index: int,
+        tl_dist: float,
+        t_now: float,
+        target_toa: float,
+        headway_error: float,
+        planned_action: str,
+        planned_delta_t: float,
+        delta_t_max_s: float,
+    ) -> Tuple[str, float, Dict[str, object]]:
+        """Recompute the TLS action against the current phase state using the planned ToA."""
+        diag: Dict[str, object] = {
+            "bus_id": str(bus_id),
+            "tl_id": str(tl_id),
+            "tl_index": int(tl_index),
+            "tl_dist": float(tl_dist),
+            "target_toa": float(target_toa),
+            "planned_action": str(planned_action),
+            "planned_delta_t": float(planned_delta_t),
+        }
+
+        valid_planned = str(planned_action) in ("GREEN_EXTEND", "GREEN_CALLBACK") and float(planned_delta_t) > 0.0
+        if float(delta_t_max_s) <= 1e-6 or float(tl_dist) < 0.0 or float(target_toa) <= float(t_now) + 1e-6:
+            if valid_planned:
+                diag["source"] = "planned_fallback_invalid_refine"
+                return str(planned_action), float(min(float(planned_delta_t), float(delta_t_max_s))), diag
+            diag["source"] = "keep_invalid_refine"
+            return "KEEP", 0.0, diag
+
+        desired_travel = max(0.1, float(target_toa) - float(t_now))
+        desired_speed = float(tl_dist) / float(desired_travel) if float(tl_dist) > 1e-6 else 0.5
+        desired_speed = max(0.5, min(float(args.max_speed), float(desired_speed)))
+        dyn_action, dyn_delta, dyn_diag = _decide_tls_micro_adjust_for_bus(
+            bus_id=str(bus_id),
+            tl_id=str(tl_id),
+            tl_index=int(tl_index),
+            tl_dist=float(tl_dist),
+            t_now=float(t_now),
+            rec_speed=float(desired_speed),
+            headway_error=float(headway_error),
+            delta_t_max_s=float(delta_t_max_s),
+        )
+        diag["desired_speed"] = float(desired_speed)
+        diag["dynamic_diag"] = dict(dyn_diag)
+        if str(dyn_action) in ("GREEN_EXTEND", "GREEN_CALLBACK") and float(dyn_delta) > 0.0:
+            diag["source"] = "target_toa_refine"
+            return str(dyn_action), float(min(float(dyn_delta), float(delta_t_max_s))), diag
+
+        if valid_planned:
+            diag["source"] = "planned_fallback"
+            return str(planned_action), float(min(float(planned_delta_t), float(delta_t_max_s))), diag
+
+        diag["source"] = "keep"
         return "KEEP", 0.0, diag
 
     # Random incident behaviors (simulate sudden slow/brake/stop events)
@@ -2067,7 +2168,7 @@ def main():
                                     tl_control_enabled
                                     and tl_id_v
                                     and next_dist > 1e-6
-                                    and next_dist <= float(args.tl_control_distance)
+                                    and next_dist <= float(effective_tl_control_distance)
                                     and not bool(getattr(v, "at_stop", False))
                                 )
                                 doc_meta_by_bus[bus_key] = {
@@ -2148,6 +2249,9 @@ def main():
                                 raw = None
                                 if isinstance(getattr(doc_joint_plan, "debug", None), dict):
                                     raw = doc_joint_plan.debug.get("per_vehicle_signal")  # type: ignore[union-attr]
+                                raw_req = None
+                                if isinstance(getattr(doc_joint_plan, "debug", None), dict):
+                                    raw_req = doc_joint_plan.debug.get("per_vehicle_signal_request")  # type: ignore[union-attr]
                                 if not isinstance(raw, dict):
                                     g_action = str(getattr(doc_joint_plan.signal_action, "action", "KEEP"))
                                     try:
@@ -2185,6 +2289,40 @@ def main():
                                             "source": "doc_global_l2",
                                             "tl_id": str(tl_id),
                                         }
+                                if isinstance(raw_req, dict):
+                                    for bus_key, req in raw_req.items():
+                                        if not isinstance(req, dict):
+                                            continue
+                                        meta = doc_meta_by_bus.get(str(bus_key))
+                                        if not isinstance(meta, dict):
+                                            continue
+                                        if not bool(meta.get("signal_active", False)):
+                                            continue
+                                        action = str(req.get("action", "KEEP"))
+                                        try:
+                                            delta = float(req.get("delta_t", 0.0) or 0.0)
+                                        except Exception:
+                                            delta = 0.0
+                                        if action not in ("GREEN_EXTEND", "GREEN_CALLBACK") or delta <= 0.0:
+                                            continue
+                                        tl_id = str(req.get("tl_id", meta.get("tl_id", "")) or "")
+                                        if not tl_id:
+                                            continue
+                                        prev = new_doc_cache.get(str(bus_key))
+                                        prev_delta = 0.0
+                                        if isinstance(prev, dict):
+                                            try:
+                                                prev_delta = float(prev.get("delta_t", 0.0) or 0.0)
+                                            except Exception:
+                                                prev_delta = 0.0
+                                        if (not isinstance(prev, dict)) or float(delta) > float(prev_delta):
+                                            new_doc_cache[str(bus_key)] = {
+                                                "action": str(action),
+                                                "delta_t": float(delta),
+                                                "source": "doc_global_request",
+                                                "tl_id": str(tl_id),
+                                                "priority_score": float(req.get("priority_score", 0.0) or 0.0),
+                                            }
                                 doc_joint_cache_by_bus = new_doc_cache
                         except Exception as e_doc_joint:
                             record_quality(
@@ -2239,7 +2377,7 @@ def main():
                                         next_dist = float(getattr(v, "next_tl_dist", 0.0) or 0.0)
                                     except Exception:
                                         next_dist = 0.0
-                                    if next_dist <= 1e-6 or next_dist > float(args.tl_control_distance):
+                                    if next_dist <= 1e-6 or next_dist > float(effective_tl_control_distance):
                                         continue
                                     if bool(getattr(v, "at_stop", False)):
                                         continue
@@ -2509,7 +2647,7 @@ def main():
                             if not tls_meta:
                                 continue
                             tl_id, tl_index, tl_dist = tls_meta
-                            if float(tl_dist) > float(args.tl_control_distance):
+                            if float(tl_dist) > float(effective_tl_control_distance):
                                 continue
                             # Planned bus-stop dwell has priority; avoid requesting TSP while the bus is in service.
                             if bus_id in stop_wait_until:
@@ -2899,7 +3037,7 @@ def main():
                     if not tls_meta:
                         continue
                     tl_id, tl_index, tl_dist = tls_meta
-                    if float(tl_dist) > float(args.tl_control_distance):
+                    if float(tl_dist) > float(effective_tl_control_distance):
                         continue
                     _rec_speed, tl_action, tl_delta = recommendations.get(bus_id, (args.max_speed, "KEEP", 0.0))
                     if float(tl_delta or 0.0) <= 0.0:
@@ -2913,7 +3051,7 @@ def main():
                     if str(tl_id) in NON_CONTROLLABLE_TLS:
                         continue
                     last_t = tl_last_control_time.get(tl_id, -1e9)
-                    if sim_time - float(last_t) < float(args.tl_control_min_interval):
+                    if sim_time - float(last_t) < float(effective_tl_control_min_interval):
                         continue
 
                     # Applicability check: apply extend/callback to the *current* phase only when the connection matches.

@@ -58,10 +58,19 @@ class Reachability:
 
 
 def l1_perceive(snapshot: Snapshot) -> L1Context:
-    """L1-Perception: build base green windows for the next horizon cycles."""
+    """L1-Perception: build base green windows for the next horizon cycles.
+    
+    For green wave coordination, we consider multiple signal cycles (default 3) to enable
+    multi-cycle arrival time optimization. This allows vehicles to target green windows
+    in future cycles without explicit phase difference calculation.
+    """
     t_now = float(snapshot.t_now)
     signal = snapshot.signal
     cfg = snapshot.config
+
+    # Extend horizon to support multi-cycle green wave coordination.
+    # Default to 3 cycles: current + 2 future cycles for sufficient coordination range.
+    horizon_cycles = max(3, int(getattr(cfg, 'horizon_cycles', 3)))
 
     # Shrink green windows slightly to reduce boundary misses under execution clamps.
     # Use 2 simulation steps as safety margin (min 0.1s).
@@ -96,15 +105,28 @@ def l1_perceive(snapshot: Snapshot) -> L1Context:
                 spans_multiple = False
 
         if spans_multiple:
+            # Segments already cover multiple cycles; use as-is but ensure horizon coverage.
             for a, b in segments:
                 _add_window(a, b)
+            # Extend to horizon_cycles if segments don't cover enough future cycles.
+            if segments:
+                latest_end = max(b for _a, b in segments)
+                current_cycle_idx = int((latest_end - float(signal.green_start_abs)) / float(signal.cycle))
+                for k in range(current_cycle_idx + 1, horizon_cycles):
+                    shift = k * float(signal.cycle)
+                    for a, b in segments:
+                        # Only add if within reasonable horizon (avoid excessive extension)
+                        if k < horizon_cycles:
+                            _add_window(a + shift, b + shift)
         else:
-            for k in range(int(cfg.horizon_cycles)):
+            # Single-cycle segments: replicate across horizon_cycles for multi-cycle coordination.
+            for k in range(horizon_cycles):
                 shift = k * float(signal.cycle)
                 for a, b in segments:
                     _add_window(a + shift, b + shift)
     else:
-        for k in range(int(cfg.horizon_cycles)):
+        # Standard mode: generate green windows for each cycle in horizon.
+        for k in range(horizon_cycles):
             start = float(signal.green_start_abs) + k * float(signal.cycle)
             end = float(signal.green_end_abs) + k * float(signal.cycle)
             _add_window(start, end)

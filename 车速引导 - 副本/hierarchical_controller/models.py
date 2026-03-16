@@ -44,8 +44,9 @@ class VehicleState:
     front_gap: Optional[float]
     front_rel_speed: Optional[float]
     pending_stop_duration: float = 0.0
-    global_distance: float = 0.0
-    # Optional: upcoming traffic light (TLS) information for green-window-aware planning.
+    global_distance: float = 0.0    # GPS coordinates for trajectory matching
+    lat: Optional[float] = None
+    lon: Optional[float] = None    # Optional: upcoming traffic light (TLS) information for green-window-aware planning.
     # These fields are primarily used by the fleet-global (plan_fleet_global) heuristic.
     next_tl_id: Optional[str] = None
     next_tl_index: Optional[int] = None

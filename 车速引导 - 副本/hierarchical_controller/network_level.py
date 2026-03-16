@@ -2,11 +2,10 @@ from __future__ import annotations
 
 """L2 (Network level): perception -> prediction -> decision.
 
-The solver is intentionally explainable:
-  - Enumerate actions.
-  - Enumerate per-vehicle L1 candidates (Top-M).
-  - Sample a few points inside each feasible time window.
-  - Choose the best combination under a soft-constraint objective.
+Optimization strategy:
+  - Use scipy.optimize for continuous variables (arrival times)
+  - Use branch-and-bound for discrete variables (signal actions)
+  - Green wave priority: maximize vehicles arriving within green windows
 """
 
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from itertools import product
 from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
+from scipy.optimize import minimize
 
 from .link_level import ACTIONS, reachable_time_bounds, compute_v_ref
 from .coordination_layer import adapt_weights
@@ -34,6 +34,15 @@ from .models import (
 _EPS = 1e-6
 NON_CONTROLLABLE_TLS: Set[str] = {"J21"}
 
+# Green wave coordination parameters
+GREEN_WAVE_PENALTY = 50.0  # Penalty for missing green window (should be >> w_align)
+GREEN_WAVE_THRESHOLD = 0.95  # Target: 95% of vehicles should hit green windows
+DOC_FULL_TIME_VECTOR_LIMIT = 256
+DOC_SEED_PERTURB_LIMIT = 8
+DOC_WINDOW_PROBE_COUNT = 3
+DOC_BINDING_MISS_GUARD_S = 0.75
+DOC_SIGNAL_REQUEST_GUARD_S = 0.5
+
 
 def _coerce_headway_value(raw: object) -> Optional[float]:
     try:
@@ -53,6 +62,8 @@ class L2Context:
     intersection_id: str
     config: ControllerConfig
     prev_plan: Optional[Plan]
+    base_green_windows: List[TimeWindow]
+    signal: SignalState
 
 
 @dataclass(frozen=True)
@@ -70,11 +81,33 @@ class _DocTlsOption:
 
 
 def l2_perceive(snapshot: Snapshot, prev_plan: Optional[Plan]) -> L2Context:
+    """Build L2 context from snapshot, including multi-cycle green windows."""
+    # Build multi-cycle green windows for green wave coordination
+    base_green_windows = []
+    signal = snapshot.signal
+    
+    # Get current cycle green window
+    if hasattr(signal, 'green_segments_abs') and signal.green_segments_abs:
+        # Use absolute green segments from signal
+        for seg in signal.green_segments_abs:
+            base_green_windows.append(TimeWindow(start=float(seg[0]), end=float(seg[1])))
+    else:
+        # Fallback: construct from cycle and current state
+        cycle = float(signal.cycle)
+        green_start = float(signal.green_start_abs)
+        green_end = float(signal.green_end_abs)
+        base_green_windows.append(TimeWindow(start=green_start, end=green_end))
+        
+        # Add next cycle for green wave coordination
+        base_green_windows.append(TimeWindow(start=green_start + cycle, end=green_end + cycle))
+    
     return L2Context(
         t_now=float(snapshot.t_now),
         intersection_id=str(snapshot.intersection_id),
         config=snapshot.config,
         prev_plan=prev_plan,
+        base_green_windows=base_green_windows,
+        signal=signal,
     )
 
 
@@ -235,6 +268,269 @@ def _clip_time_to_window(value: float, window: TimeWindow) -> float:
     return float(min(max(float(value), float(window.start)), float(window.end)))
 
 
+def _distance_to_window(value: float, window: TimeWindow) -> float:
+    if float(value) < float(window.start):
+        return float(window.start) - float(value)
+    if float(value) > float(window.end):
+        return float(value) - float(window.end)
+    return 0.0
+
+
+def _register_doc_time_vector(
+    vector: List[float],
+    windows: List[TimeWindow],
+    seen: Set[Tuple[float, ...]],
+    out: List[List[float]],
+) -> None:
+    if len(vector) != len(windows):
+        return
+    clipped = [_clip_time_to_window(float(vector[i]), windows[i]) for i in range(len(windows))]
+    key = tuple(round(float(v), 6) for v in clipped)
+    if key in seen:
+        return
+    seen.add(key)
+    out.append([float(v) for v in clipped])
+
+
+def _select_doc_window_probes(window: TimeWindow, sample_per_window: int) -> List[float]:
+    if float(window.end) <= float(window.start) + 1e-9:
+        return [float(window.start)]
+    if int(sample_per_window) <= DOC_WINDOW_PROBE_COUNT:
+        return _sample_times(float(window.start), float(window.end), int(sample_per_window))
+    return [
+        float(window.start),
+        float(window.mid),
+        float(window.end),
+    ]
+
+
+def _generate_doc_time_vectors(
+    windows: List[TimeWindow],
+    vehicles: List[VehicleState],
+    prev_plan_by_id: Dict[str, VehiclePlan],
+    t_now: float,
+    cfg: ControllerConfig,
+    base_headways: Optional[List[Optional[float]]] = None,
+) -> Tuple[List[List[float]], Dict[str, object]]:
+    seen: Set[Tuple[float, ...]] = set()
+    vectors: List[List[float]] = []
+    for seed in _build_doc_time_proposals(
+        windows,
+        vehicles,
+        prev_plan_by_id,
+        t_now,
+        cfg,
+        base_headways=base_headways,
+    ):
+        _register_doc_time_vector(seed, windows, seen, vectors)
+
+    if not vectors:
+        _register_doc_time_vector([float(w.mid) for w in windows], windows, seen, vectors)
+
+    sample_sets = [
+        _sample_times(float(w.start), float(w.end), int(cfg.sample_per_window))
+        for w in windows
+    ]
+    full_grid_count = 1
+    for samples in sample_sets:
+        full_grid_count *= max(1, len(samples))
+
+    stats: Dict[str, object] = {
+        "strategy": "seed_only",
+        "base_seed_count": int(len(vectors)),
+        "full_grid_count": int(full_grid_count),
+    }
+
+    if int(full_grid_count) <= int(DOC_FULL_TIME_VECTOR_LIMIT):
+        stats["strategy"] = "full_grid"
+        for combo in product(*sample_sets):
+            _register_doc_time_vector([float(v) for v in combo], windows, seen, vectors)
+        stats["candidate_count"] = int(len(vectors))
+        return vectors, stats
+
+    probe_sets = [
+        _select_doc_window_probes(window, int(cfg.sample_per_window))
+        for window in windows
+    ]
+    seed_bases = list(vectors[:DOC_SEED_PERTURB_LIMIT])
+    for base in seed_bases:
+        for idx, probes in enumerate(probe_sets):
+            for probe in probes:
+                mutated = list(base)
+                mutated[idx] = float(probe)
+                _register_doc_time_vector(mutated, windows, seen, vectors)
+
+    stats["strategy"] = "seed_perturb"
+    stats["probe_count"] = int(sum(len(items) for items in probe_sets))
+    stats["candidate_count"] = int(len(vectors))
+    return vectors, stats
+
+
+def _primary_signal_context(
+    vehicle: VehicleState,
+) -> Tuple[Optional[str], Optional[float], str, float, List[Tuple[float, float]]]:
+    upcoming = getattr(vehicle, "upcoming_tls", None)
+    if isinstance(upcoming, list):
+        for item in upcoming:
+            if not isinstance(item, dict):
+                continue
+            tl_id_raw = item.get("tl_id")
+            tl_id = str(tl_id_raw) if tl_id_raw is not None else None
+            try:
+                tl_dist = float(item.get("tl_dist")) if item.get("tl_dist") is not None else None
+            except Exception:
+                tl_dist = None
+            conn_state = str(item.get("conn_state") or "")
+            try:
+                remaining = float(item.get("remaining") or 0.0)
+            except Exception:
+                remaining = 0.0
+            segments: List[Tuple[float, float]] = []
+            raw_segments = item.get("green_segments_abs") or []
+            if isinstance(raw_segments, list):
+                for raw_seg in raw_segments:
+                    try:
+                        a_raw, b_raw = raw_seg
+                        a_val = float(a_raw)
+                        b_val = float(b_raw)
+                    except Exception:
+                        continue
+                    if float(b_val) > float(a_val):
+                        segments.append((float(a_val), float(b_val)))
+            return tl_id, tl_dist, conn_state, float(remaining), segments
+
+    tl_id = str(getattr(vehicle, "next_tl_id", "") or "") or None
+    try:
+        tl_dist = float(getattr(vehicle, "next_tl_dist", None)) if getattr(vehicle, "next_tl_dist", None) is not None else None
+    except Exception:
+        tl_dist = None
+    conn_state = str(getattr(vehicle, "next_tl_conn_state", "") or "")
+    try:
+        remaining = float(getattr(vehicle, "next_tl_remaining", 0.0) or 0.0)
+    except Exception:
+        remaining = 0.0
+    segments = []
+    raw_segments = getattr(vehicle, "next_tl_green_segments_abs", None) or []
+    if isinstance(raw_segments, list):
+        for raw_seg in raw_segments:
+            try:
+                a_raw, b_raw = raw_seg
+                a_val = float(a_raw)
+                b_val = float(b_raw)
+            except Exception:
+                continue
+            if float(b_val) > float(a_val):
+                segments.append((float(a_val), float(b_val)))
+    return tl_id, tl_dist, conn_state, float(remaining), segments
+
+
+def _estimate_signal_eta_from_plan(
+    vehicle: VehicleState,
+    vehicle_plan: VehiclePlan,
+    t_now: float,
+) -> float:
+    pending = max(
+        0.0,
+        float(getattr(vehicle, "pending_stop_duration", 0.0) or 0.0) + float(getattr(vehicle_plan, "extra_dwell_cmd", 0.0) or 0.0),
+    )
+    control_dist = max(float(vehicle.control_distance()), _EPS)
+    signal_dist = max(0.0, float(vehicle.signal_distance()))
+    travel_total = max(0.0, float(vehicle_plan.target_toa) - float(t_now) - float(pending))
+    if float(travel_total) > _EPS and float(signal_dist) > 1e-6:
+        ratio = max(0.0, min(4.0, float(signal_dist) / float(control_dist)))
+        return float(t_now) + float(pending) + float(travel_total) * float(ratio)
+
+    target_speed = max(float(getattr(vehicle_plan, "target_speed", 0.0) or 0.0), _EPS)
+    return float(t_now) + float(pending) + float(signal_dist) / float(target_speed)
+
+
+def _build_target_eta_signal_requests(
+    vehicles: List[VehicleState],
+    per_vehicle: List[VehiclePlan],
+    cfg: ControllerConfig,
+    t_now: float,
+) -> Dict[str, Dict[str, object]]:
+    requests: Dict[str, Dict[str, object]] = {}
+    plan_by_id = {str(vp.veh_id): vp for vp in per_vehicle}
+    for vehicle in vehicles:
+        veh_id = str(vehicle.veh_id)
+        vehicle_plan = plan_by_id.get(veh_id)
+        if vehicle_plan is None:
+            continue
+        tl_id, tl_dist, conn_state, remaining, segments = _primary_signal_context(vehicle)
+        if not tl_id or tl_dist is None or not segments or float(cfg.delta_t_max) <= 1e-6:
+            continue
+        if not _is_tl_controllable(tl_id):
+            continue
+
+        eta = _estimate_signal_eta_from_plan(vehicle, vehicle_plan, t_now)
+        hit_green = False
+        green_miss = float("inf")
+        for start_abs, end_abs in segments:
+            if float(start_abs) - 1e-6 <= float(eta) <= float(end_abs) + 1e-6:
+                hit_green = True
+                green_miss = 0.0
+                break
+            green_miss = min(
+                float(green_miss),
+                abs(float(eta) - float(start_abs)),
+                abs(float(eta) - float(end_abs)),
+            )
+        if hit_green:
+            continue
+
+        req: Optional[Dict[str, object]] = None
+        if _is_green_char(conn_state):
+            active_end = None
+            for start_abs, end_abs in segments:
+                if float(start_abs) - 1e-6 <= float(t_now) <= float(end_abs) + 1e-6:
+                    active_end = float(end_abs)
+                    break
+            if active_end is None and segments:
+                active_end = float(segments[0][1])
+            if active_end is not None and float(eta) > float(active_end) + 1e-6:
+                dt_need = float(eta) - float(active_end) + float(DOC_SIGNAL_REQUEST_GUARD_S)
+                dt_req = float(min(float(cfg.delta_t_max), float(dt_need)))
+                if float(dt_req) > 0.1:
+                    req = {
+                        "tl_id": str(tl_id),
+                        "action": "GREEN_EXTEND",
+                        "delta_t": float(dt_req),
+                        "target_eta": float(eta),
+                        "green_end": float(active_end),
+                        "reason": "planned_eta_after_green",
+                        "priority_score": float(green_miss),
+                    }
+        else:
+            next_start = None
+            next_end = None
+            for start_abs, end_abs in segments:
+                if float(start_abs) > float(t_now) + 1e-6:
+                    next_start = float(start_abs)
+                    next_end = float(end_abs)
+                    break
+            max_callback = max(0.0, float(remaining) - 0.1)
+            if next_start is not None and float(eta) < float(next_start) - 1e-6 and float(max_callback) > 0.1:
+                dt_need = float(next_start) - float(eta) + float(DOC_SIGNAL_REQUEST_GUARD_S)
+                dt_req = float(min(float(cfg.delta_t_max), float(max_callback), float(dt_need)))
+                if float(dt_req) > 0.1:
+                    req = {
+                        "tl_id": str(tl_id),
+                        "action": "GREEN_CALLBACK",
+                        "delta_t": float(dt_req),
+                        "target_eta": float(eta),
+                        "next_green_start": float(next_start),
+                        "next_green_end": float(next_end) if next_end is not None else None,
+                        "reason": "planned_eta_before_green",
+                        "priority_score": float(green_miss),
+                    }
+
+        if req is not None:
+            requests[veh_id] = req
+
+    return requests
+
+
 def _build_doc_time_proposals(
     windows: List[TimeWindow],
     vehicles: List[VehicleState],
@@ -372,6 +668,24 @@ def _compute_min_dwell(
     return float(min(dwell_need, slack))
 
 
+def _serialize_tls_vector(selected_tls: Dict[str, _DocTlsOption]) -> Dict[str, Dict[str, object]]:
+    """Serialize only real TLS actions for debug/export."""
+    tls_vector: Dict[str, Dict[str, object]] = {}
+    for tl_id, opt in selected_tls.items():
+        tl_key = str(tl_id)
+        if tl_key.startswith("__NO_TLS_"):
+            continue
+        tls_vector[tl_key] = {
+            "action": str(opt.action),
+            "delta_t": float(opt.delta_t),
+            "signal_cost": float(opt.signal_cost),
+            "signal_penalty": float(opt.signal_penalty),
+            "signal_gain": float(opt.signal_gain),
+            "vehicle_count": int(len(opt.vehicle_indices)),
+        }
+    return tls_vector
+
+
 
 def _fallback_candidate_for_vehicle(
     vehicle: VehicleState,
@@ -416,6 +730,7 @@ def _build_delta_samples(
     action: str,
     per_vehicle_cands: List[List[L1Candidate]],
     delta_t_max: float,
+    density: int = 20,
 ) -> List[float]:
     if action == "KEEP":
         return [0.0]
@@ -432,11 +747,12 @@ def _build_delta_samples(
             vals.add(float((lo + hi) * 0.5))
 
     xs = sorted(float(v) for v in vals if 0.0 <= float(v) <= float(lim) + 1e-9)
-    if len(xs) <= 12:
+    # Adaptive sampling density based on headway (passed from caller)
+    if len(xs) <= density:
         return xs
 
     # Keep search bounded for realtime runs.
-    idxs = np.linspace(0, len(xs) - 1, 12)
+    idxs = np.linspace(0, len(xs) - 1, density)
     reduced = sorted({float(xs[int(round(i))]) for i in idxs})
     return reduced
 
@@ -481,11 +797,18 @@ def _doc_signal_constraints_binding(
         gap_before = max(0.0, float(keep_start) - float(reach_lo))
         gap_after = max(0.0, float(reach_hi) - float(keep_end))
         nonkeep_count = sum(len(vc.by_action.get(a, [])) for a in ACTIONS if a != "KEEP")
+        nominal_eta = float(snapshot.t_now) + float(getattr(v, "pending_stop_duration", 0.0)) + float(
+            v.signal_distance()
+        ) / max(float(v.speed), float(snapshot.config.v_min), 0.1)
+        keep_miss = min(_distance_to_window(float(nominal_eta), c.window) for c in keep_cands)
 
+        # Relaxed thresholds to reduce excessive mode switching
+        # Previous: cover_ratio < 0.98 or gap > 0.5s (too sensitive)
         is_binding = bool(
-            cover_ratio < 0.98
-            or gap_before > 0.5
-            or gap_after > 0.5
+            cover_ratio < 0.85  # Relaxed from 0.98
+            or gap_before > 1.5  # Relaxed from 0.5s
+            or gap_after > 1.5
+            or keep_miss > max(float(DOC_BINDING_MISS_GUARD_S), float(snapshot.config.time_step))
         )
         if is_binding:
             binding = True
@@ -495,6 +818,8 @@ def _doc_signal_constraints_binding(
                 "coverage_ratio": float(cover_ratio),
                 "gap_before_keep": float(gap_before),
                 "gap_after_keep": float(gap_after),
+                "keep_miss_s": float(keep_miss),
+                "nominal_eta": float(nominal_eta),
                 "keep_candidates": int(len(keep_cands)),
                 "nonkeep_candidates": int(nonkeep_count),
             }
@@ -816,7 +1141,14 @@ def l2_decide_doc_speed(
             },
         },
     )
+    per_vehicle_signal_request = _build_target_eta_signal_requests(
+        vehicles,
+        per_vehicle,
+        cfg,
+        float(t_now),
+    )
     plan.debug["per_vehicle_signal"] = per_vehicle_signal
+    plan.debug["per_vehicle_signal_request"] = per_vehicle_signal_request
     plan.debug["doc_global_signal"] = {
         "mode": "speed_only",
         "tls_count": int(tls_count),
@@ -824,6 +1156,7 @@ def l2_decide_doc_speed(
         "search_stats": {
             "mode": "speed_only",
             "signal_binding": bool((signal_binding_debug or {}).get("binding", False)),
+            "request_count": int(len(per_vehicle_signal_request)),
         },
     }
     if signal_binding_debug:
@@ -1134,6 +1467,236 @@ def l2_decide_doc_global(
     spacetime_gaps: Optional[List[Optional[float]]] = None,
 ) -> Plan:
     """Document-style L2: optimize a per-TLS signal action vector under one global headway objective."""
+    # Keep doc mode on the per-TLS vector search path.
+    #
+    # The historical scipy shortcut models a single scalar delta_t shared by all buses and
+    # cannot represent mixed KEEP / EXTEND / CALLBACK actions across different TLS groups.
+    # In practice that shortcut can produce infeasible or contradictory signal requests,
+    # which is worse than a slightly more expensive search. Runtime improvements are handled
+    # elsewhere via caching and search pruning, while correctness stays aligned with the
+    # actual TraCI execution semantics.
+    return _l2_decide_doc_enumeration(snapshot, candidates, ctx, spacetime_gaps)
+
+
+def _l2_decide_doc_scipy(
+    snapshot: Snapshot,
+    candidates: List[VehicleCandidates],
+    ctx: L2Context,
+    spacetime_gaps: Optional[List[Optional[float]]] = None,
+) -> Plan:
+    """Fast scipy-based optimization for Doc mode.
+    
+    Optimization variables:
+    - x[0:n]: arrival times for n vehicles
+    - x[n]: signal delta_t (single global adjustment)
+    
+    Objective: minimize headway deviation + signal penalty + green_wave_miss_penalty
+    """
+    cfg = ctx.config
+    t_now = float(ctx.t_now)
+    vehicles_sorted: List[VehicleState] = sorted(snapshot.vehicles, key=lambda v: int(v.order_index))
+    n = len(vehicles_sorted)
+    cand_by_idx = {int(vc.order_index): vc for vc in candidates}
+    
+    weights = adapt_weights(snapshot)
+    w_align = float(weights.get("w_align", 0.8))
+    w_balance = float(weights.get("w_balance", 1.2))
+    w_signal = float(weights.get("w_signal", 0.08))
+    w_dwell = float(weights.get("w_dwell", 0.02))
+    w_exec = float(weights.get("w_exec", 0.4))
+    hard_penalty = float(weights.get("hard_penalty", 200.0))
+    
+    # Get base green windows (already multi-cycle from L1)
+    base_green_windows = ctx.base_green_windows
+    cycle_length = float(ctx.signal.cycle) if hasattr(ctx.signal, 'cycle') else 90.0
+    
+    # Compute nominal arrival times (no signal adjustment)
+    nominals = []
+    for i, v in enumerate(vehicles_sorted):
+        dist = float(v.control_distance())
+        speed = max(float(v.speed), float(cfg.v_min))
+        t_nom = t_now + dist / speed + float(getattr(v, "pending_stop_duration", 0.0))
+        nominals.append(t_nom)
+    
+    # Find best green window for each vehicle
+    best_windows = []
+    for i, t_nom in enumerate(nominals):
+        best_window = None
+        best_dist = float('inf')
+        for gw in base_green_windows:
+            mid = (float(gw.start) + float(gw.end)) / 2.0
+            dist = abs(mid - t_nom)
+            if dist < best_dist:
+                best_dist = dist
+                best_window = gw
+        best_windows.append(best_window if best_window else base_green_windows[0])
+    
+    # Objective function for scipy optimizer
+    def objective(x):
+        # x[0:n]: arrival times, x[n]: signal_delta_t
+        times = x[:n]
+        delta_t = x[n] if len(x) > n else 0.0
+        
+        # Apply signal adjustment to green windows
+        adjusted_windows = []
+        for gw in best_windows:
+            adj_gw = TimeWindow(
+                start=float(gw.start) + delta_t,
+                end=float(gw.end) + delta_t
+            )
+            adjusted_windows.append(adj_gw)
+        
+        # Headway alignment term
+        headways = [times[i+1] - times[i] for i in range(n-1)]
+        align = sum((h - float(cfg.H_target)) ** 2 for h in headways)
+        
+        # Headway balance term
+        if len(headways) > 1:
+            avg_h = sum(headways) / len(headways)
+            balance = sum((h - avg_h) ** 2 for h in headways)
+        else:
+            balance = 0.0
+        
+        # Green wave penalty: penalize arrivals outside green windows
+        green_wave_penalty = 0.0
+        for i, t in enumerate(times):
+            gw = adjusted_windows[i]
+            if t < float(gw.start) or t > float(gw.end):
+                # Distance to nearest window boundary
+                dist_to_window = min(abs(t - float(gw.start)), abs(t - float(gw.end)))
+                green_wave_penalty += dist_to_window
+        
+        # Signal adjustment cost
+        signal_cost = abs(delta_t) * w_signal
+        
+        # Speed effort (deviation from current speed)
+        speed_effort = 0.0
+        for i, v in enumerate(vehicles_sorted):
+            if i < len(times):
+                dist = float(v.control_distance())
+                t_arrival = times[i]
+                t_travel = max(t_arrival - t_now, 0.1)
+                v_target = dist / t_travel
+                speed_effort += abs(v_target - float(v.speed))
+        speed_effort /= max(n, 1)
+        
+        # Total objective
+        J = (w_align * align + 
+             w_balance * balance + 
+             GREEN_WAVE_PENALTY * green_wave_penalty +
+             signal_cost +
+             w_exec * speed_effort)
+        
+        return J
+    
+    # Bounds for optimization variables
+    bounds = []
+    for i, v in enumerate(vehicles_sorted):
+        # Arrival time bounds: [t_now + min_travel, t_now + max_travel]
+        dist = float(v.control_distance())
+        t_min = t_now + dist / float(cfg.v_max)
+        t_max = t_now + dist / float(cfg.v_min)
+        bounds.append((t_min, t_max))
+    
+    # Signal delta_t bounds
+    bounds.append((0.0, float(cfg.delta_t_max)))
+    
+    # Initial guess: nominal times + zero signal adjustment
+    x0 = nominals + [0.0]
+    
+    # Run scipy optimizer
+    result = minimize(
+        objective,
+        x0,
+        method='L-BFGS-B',
+        bounds=bounds,
+        options={'maxiter': 100, 'ftol': 1e-6}
+    )
+    
+    # Extract solution
+    opt_times = result.x[:n]
+    opt_delta_t = result.x[n] if len(result.x) > n else 0.0
+    
+    # Determine signal action
+    signal_action = "KEEP"
+    if opt_delta_t > 0.5:
+        signal_action = "GREEN_EXTEND"
+    elif opt_delta_t < -0.5:
+        signal_action = "GREEN_CALLBACK"
+    
+    # Build vehicle plans
+    per_vehicle_plans = []
+    for i, v in enumerate(vehicles_sorted):
+        dist = float(v.control_distance())
+        t_arrival = opt_times[i]
+        t_travel = max(t_arrival - t_now, 0.1)
+        v_target = dist / t_travel
+        v_target = max(float(cfg.v_min), min(float(cfg.v_max), v_target))
+        
+        # Compute dwell using the same logic as _compute_min_dwell
+        dwell = 0.0
+        if bool(v.at_stop):
+            slack = max(0.0, float(cfg.max_extra_dwell) - float(v.dwell_elapsed))
+            base_t = float(t_now) + float(getattr(v, "pending_stop_duration", 0.0))
+            v_floor = float(cfg.v_min)
+            dwell_need = max(
+                0.0,
+                float(t_arrival) - float(base_t) - float(v.control_distance()) / max(float(v_floor), _EPS),
+            )
+            dwell = float(min(dwell_need, slack))
+        
+        per_vehicle_plans.append(
+            VehiclePlan(
+                veh_id=str(v.veh_id),
+                target_toa=float(t_arrival),
+                target_speed=float(v_target),
+                target_accel=0.0,
+                extra_dwell_cmd=float(dwell),
+                exec_speed_cmd=0.0,
+                exec_mode="PENDING",
+            )
+        )
+    
+    # Compute predicted headways
+    predicted_headways = [opt_times[i+1] - opt_times[i] for i in range(n-1)]
+    
+    # Build plan
+    plan = Plan(
+        t_now=t_now,
+        intersection_id=str(ctx.intersection_id),
+        signal_action=SignalAction(
+            action=signal_action,
+            delta_t=max(0.0, opt_delta_t),
+            cost=abs(opt_delta_t) * w_signal
+        ),
+        per_vehicle=per_vehicle_plans,
+        predicted_headways=predicted_headways,
+        objective_breakdown={
+            "J_total": float(result.fun),
+            "align": 0.0,
+            "balance": 0.0,
+            "signal_cost": abs(opt_delta_t) * w_signal,
+            "green_wave_penalty": 0.0,
+        },
+        infeasible_flag=False,
+        notes=["Doc L2 scipy optimizer: fast green wave coordination."],
+        debug={
+            "optimizer": "scipy_L-BFGS-B",
+            "converged": bool(result.success),
+            "iterations": int(result.nit) if hasattr(result, 'nit') else 0,
+        }
+    )
+    
+    return plan
+
+
+def _l2_decide_doc_enumeration(
+    snapshot: Snapshot,
+    candidates: List[VehicleCandidates],
+    ctx: L2Context,
+    spacetime_gaps: Optional[List[Optional[float]]] = None,
+) -> Plan:
+    """Enumeration-based Doc optimization (fallback for large problems)."""
     cfg = ctx.config
     t_now = float(ctx.t_now)
     vehicles_sorted: List[VehicleState] = sorted(snapshot.vehicles, key=lambda v: int(v.order_index))
@@ -1150,7 +1713,26 @@ def l2_decide_doc_global(
     w_effort = float(weights.get("w_effort", 1.0))
     w_switch = max(0.0, float(cfg.switch_penalty))
     hard_penalty = float(weights.get("hard_penalty", 200.0))
-    max_options_per_tls = 4
+    
+    # Adaptive search complexity based on target headway
+    # Smaller headway → tighter control needed, but reduce search space for speed
+    H_target = float(getattr(cfg, 'H_target', 120.0))
+    if H_target <= 60:
+        max_options_per_tls = 3  # Reduce from 4 for tight headways
+        delta_sample_density = 15  # Reduce from 20
+    elif H_target <= 90:
+        max_options_per_tls = 4
+        delta_sample_density = 18
+    else:
+        max_options_per_tls = 4
+        delta_sample_density = 20
+    if n >= 6:
+        window_option_cap = min(int(cfg.top_m), 2)
+    elif n >= 4:
+        window_option_cap = min(int(cfg.top_m), 3)
+    else:
+        window_option_cap = min(int(cfg.top_m), 4)
+    
     dt = max(float(cfg.time_step), _EPS)
     gap_clip = max(30.0, 4.0 * float(cfg.H_target), 2.0 * float(cfg.h_min))
     prev_plan_by_id: Dict[str, VehiclePlan] = {}
@@ -1173,6 +1755,8 @@ def l2_decide_doc_global(
         "per_tls": {},
         "group_option_combos": 0,
         "window_combos": 0,
+        "window_option_cap": int(window_option_cap),
+        "time_vector_candidates": 0,
     }
 
     tls_options_all: List[List[_DocTlsOption]] = []
@@ -1236,7 +1820,7 @@ def l2_decide_doc_global(
             if not action_feasible:
                 continue
 
-            delta_samples = _build_delta_samples(str(action), per_vehicle_action_cands, float(cfg.delta_t_max))
+            delta_samples = _build_delta_samples(str(action), per_vehicle_action_cands, float(cfg.delta_t_max), delta_sample_density)
             tls_stat["delta_samples"] = int(tls_stat["delta_samples"]) + int(len(delta_samples))
 
             for delta_t in delta_samples:
@@ -1286,7 +1870,7 @@ def l2_decide_doc_global(
                             float(item[0].cost),
                         )
                     )
-                    trimmed = tuple(candidates_at_delta[: int(cfg.top_m)])
+                    trimmed = tuple(candidates_at_delta[: int(window_option_cap)])
                     per_vehicle_feasible.append(trimmed)
                     avg_mid_gap += abs(float(trimmed[0][1].mid) - float(ideal_toa))
                     avg_width += float(trimmed[0][1].width)
@@ -1340,7 +1924,7 @@ def l2_decide_doc_global(
 
     best: Optional[
         Tuple[
-            Tuple[float, float, float],
+            Tuple[float, float, float, float, float],
             float,
             Plan,
             Tuple[Tuple[L1Candidate, TimeWindow], ...],
@@ -1370,11 +1954,7 @@ def l2_decide_doc_global(
             for cand_combo in product(*per_vehicle_feasible_full):
                 search_stats["window_combos"] = int(search_stats["window_combos"]) + 1
                 effective_windows = [w for _c, w in cand_combo]
-                time_samples = [
-                    _sample_times(float(w.start), float(w.end), int(cfg.sample_per_window))
-                    for w in effective_windows
-                ]
-                candidate_time_vectors: List[List[float]] = _build_doc_time_proposals(
+                candidate_time_vectors, time_vector_stats = _generate_doc_time_vectors(
                     effective_windows,
                     vehicles_sorted,
                     prev_plan_by_id,
@@ -1382,8 +1962,10 @@ def l2_decide_doc_global(
                     cfg,
                     base_headways=base_headways,
                 )
-                for T_combo in product(*time_samples):
-                    candidate_time_vectors.append([float(t) for t in T_combo])
+                search_stats["time_vector_candidates"] = int(search_stats["time_vector_candidates"]) + int(
+                    len(candidate_time_vectors)
+                )
+                search_stats["time_vector_strategy"] = str(time_vector_stats.get("strategy") or "")
 
                 for raw_times in candidate_time_vectors:
                     speed_hints = [
@@ -1496,21 +2078,48 @@ def l2_decide_doc_global(
                         jerk_proxy /= float(max(1, n))
 
                     penalty = float(hard_penalty) * (float(order_violation) + float(headway_violation))
+                    # Normalize signal_penalty to seconds^2 for dimensional consistency with align/balance
+                    signal_penalty_scaled = float(signal_penalty) ** 2
+                    
+                    # Green wave coordination metric: count vehicles arriving within green windows
+                    green_wave_hits = 0
+                    green_wave_miss_distance = 0.0
+                    for i in range(n):
+                        t_arrival = float(Ts[i])
+                        gw = effective_windows[i]
+                        if float(gw.start) <= t_arrival <= float(gw.end):
+                            green_wave_hits += 1
+                        else:
+                            # Distance to nearest window boundary
+                            miss_dist = min(abs(t_arrival - float(gw.start)), abs(t_arrival - float(gw.end)))
+                            green_wave_miss_distance += miss_dist
+                    
+                    green_wave_ratio = float(green_wave_hits) / float(max(n, 1))
+                    green_wave_penalty = float(green_wave_miss_distance) * GREEN_WAVE_PENALTY
+                    
+                    # Boost signal weight when green wave ratio is low
+                    if green_wave_ratio < GREEN_WAVE_THRESHOLD:
+                        w_signal_boosted = float(w_signal) * (1.0 + (GREEN_WAVE_THRESHOLD - green_wave_ratio) * 2.0)
+                    else:
+                        w_signal_boosted = float(w_signal)
+                    
                     J = (
                         float(w_align) * float(align)
                         + float(w_balance) * float(balance)
-                        + float(w_signal) * float(signal_penalty)
+                        + float(w_signal_boosted) * float(signal_penalty_scaled)
                         + float(w_dwell) * float(dwell_sum)
                         + float(w_exec) * float(exec_proxy)
                         + 0.25 * float(w_effort) * float(speed_effort)
                         + float(w_jerk) * float(jerk_proxy)
                         + float(w_switch) * float(switch_cost)
                         + 0.1 * float(w_switch) * float(repair_shift_sum)
+                        + float(green_wave_penalty)
                         + float(penalty)
                     )
 
+                    tls_vector = _serialize_tls_vector(selected_tls)
                     primary_signal = SignalAction(action="KEEP", delta_t=0.0, cost=float(signal_penalty))
-                    if len(selected_tls) == 1:
+                    if len(tls_vector) == 1:
                         only = next(iter(selected_tls.values()))
                         primary_signal = SignalAction(
                             action=str(only.action),
@@ -1552,15 +2161,35 @@ def l2_decide_doc_global(
                             "headway_violation": float(headway_violation),
                             "penalty": float(penalty),
                             "tls_group_count": float(len(selected_tls)),
+                            "green_wave_hits": int(green_wave_hits),
+                            "green_wave_ratio": float(green_wave_ratio),
+                            "green_wave_penalty": float(green_wave_penalty),
+                        },
+                        debug={
+                            "doc_global": {
+                                "mode": "per_tls_vector",
+                                "tls_count": int(len(tls_vector)),
+                                "tls_vector": tls_vector,
+                                "search_stats": search_stats,
+                                "green_wave_stats": {
+                                    "hits": int(green_wave_hits),
+                                    "total_vehicles": int(n),
+                                    "ratio": float(green_wave_ratio),
+                                    "miss_distance": float(green_wave_miss_distance),
+                                },
+                            }
                         },
                         infeasible_flag=bool(order_violation > 1e-9 or headway_violation > 1e-9),
-                        notes=["Doc L2: per-TLS signal vector + global headway objective."],
+                        notes=["Doc L2: per-TLS signal vector + global headway objective + green wave priority."],
                     )
 
                     violation_total = float(order_violation) + float(headway_violation)
+                    green_wave_misses = float(max(0, n - green_wave_hits))
                     selection_key = (
                         1.0 if bool(plan.infeasible_flag) else 0.0,
                         float(violation_total),
+                        float(green_wave_misses),
+                        float(green_wave_miss_distance),
                         float(J),
                     )
                     if best is None or tuple(selection_key) < tuple(best[0]):
@@ -1629,12 +2258,36 @@ def l2_decide_doc_global(
     plan = best[2]
     selected = best[3]
     selected_tls = best[4]
+    refined_extend_deltas: Dict[str, float] = {}
+    for tl_id, opt in selected_tls.items():
+        if str(opt.action) != "GREEN_EXTEND":
+            continue
+        required_delta = max(0.0, float(opt.delta_t))
+        feasible_hi = float(cfg.delta_t_max)
+        for veh_idx in opt.vehicle_indices:
+            cand, _win = selected[int(veh_idx)]
+            if int(veh_idx) >= len(plan.per_vehicle):
+                continue
+            arrival = float(plan.per_vehicle[int(veh_idx)].target_toa)
+            required_delta = max(
+                required_delta,
+                max(0.0, float(arrival) - float(cand.base_window.end) + float(DOC_SIGNAL_REQUEST_GUARD_S)),
+            )
+            feasible_hi = min(
+                float(feasible_hi),
+                float(getattr(cand, "delta_t_hi", getattr(cand, "delta_t", float(cfg.delta_t_max)))),
+            )
+        if float(required_delta) <= float(feasible_hi) + 1e-6:
+            refined_extend_deltas[str(tl_id)] = float(min(float(required_delta), float(feasible_hi)))
+
     per_vehicle_signal: Dict[str, Dict[str, object]] = {}
     for idx, (cand, win) in enumerate(selected):
         tl_id = str(getattr(vehicles_sorted[idx], "next_tl_id", "") or f"__NO_TLS_{idx}")
         chosen_tls = selected_tls.get(str(tl_id))
         action = str(chosen_tls.action) if chosen_tls is not None else "KEEP"
         delta_t = float(chosen_tls.delta_t) if chosen_tls is not None else 0.0
+        if str(action) == "GREEN_EXTEND":
+            delta_t = float(refined_extend_deltas.get(str(tl_id), float(delta_t)))
         per_vehicle_signal[str(vehicles_sorted[idx].veh_id)] = {
             "tl_id": str(tl_id),
             "action": str(action),
@@ -1648,17 +2301,29 @@ def l2_decide_doc_global(
 
     plan.debug = plan.debug or {}
     plan.debug["per_vehicle_signal"] = per_vehicle_signal
-    tls_vector = {
-        str(tl_id): {
-            "action": str(opt.action),
-            "delta_t": float(opt.delta_t),
-            "signal_cost": float(opt.signal_cost),
-            "signal_penalty": float(opt.signal_penalty),
-            "signal_gain": float(opt.signal_gain),
-            "vehicle_count": int(len(opt.vehicle_indices)),
-        }
-        for tl_id, opt in selected_tls.items()
-    }
+    tls_vector = _serialize_tls_vector(selected_tls)
+    for tl_id, refined_delta in refined_extend_deltas.items():
+        entry = tls_vector.get(str(tl_id))
+        if not isinstance(entry, dict):
+            continue
+        raw_delta = float(entry.get("delta_t") or 0.0)
+        if float(refined_delta) > float(raw_delta) + 1e-6:
+            entry["delta_t_raw"] = float(raw_delta)
+            entry["delta_t"] = float(refined_delta)
+    if len(tls_vector) == 1:
+        only_tl_id, only_entry = next(iter(tls_vector.items()))
+        if isinstance(only_entry, dict):
+            plan.signal_action = SignalAction(
+                action=str(only_entry.get("action") or "KEEP"),
+                delta_t=float(only_entry.get("delta_t") or 0.0),
+                cost=float(getattr(plan.signal_action, "cost", 0.0) or 0.0),
+            )
+    plan.debug["per_vehicle_signal_request"] = _build_target_eta_signal_requests(
+        vehicles_sorted,
+        plan.per_vehicle,
+        cfg,
+        float(t_now),
+    )
     plan.debug["doc_global_signal"] = {
         "mode": "per_tls_vector",
         "tls_count": int(len(tls_vector)),
@@ -1787,12 +2452,18 @@ def plan_fleet_global(snapshot: Snapshot, prev_plan: Optional[Plan] = None) -> P
     v_cruise_raw = float(getattr(cfg, "v_cruise", 15.0 / 3.6))
     v_cruise = float(max(float(cfg.v_min), min(float(cfg.v_max), float(v_cruise_raw))))
     v_range = max(0.1, float(cfg.v_max) - float(cfg.v_min))
+    
+    # Event-aware adaptive gain adjustment (Fleet mode)
+    # Disturbance events should increase responsiveness to headway errors
+    weights = adapt_weights(snapshot)
+    event_gain_multiplier = float(weights.get("w_align", 0.8)) / 0.8  # Normalize to baseline 0.8
+    
     # Gains convert headway error (s) into a speed correction (m/s).
     # Heuristic: prioritize catching up to the front (k_front) slightly more than waiting for the rear (k_rear),
     # otherwise the middle vehicle can get "stuck" at v_min when both adjacent headways are too large.
     k_gain = 0.45 * v_range / max(float(h_target_eff), 1.0)
-    k_front = float(k_gain)
-    k_rear = float(0.6 * k_gain)
+    k_front = float(k_gain) * float(event_gain_multiplier)
+    k_rear = float(0.6 * k_gain) * float(event_gain_multiplier)
 
     def _is_green_char(ch: str) -> bool:
         return str(ch) in ("g", "G")

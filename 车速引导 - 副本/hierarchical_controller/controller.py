@@ -67,12 +67,25 @@ class HierarchicalController:
 
         This keeps all vehicles in one optimization and lets each vehicle use its own
         next-TLS signal model in L1.
+        
+        Note: Uses snapshot.global_spacetime_gaps for consistent headway computation
+        across all control modes (fleet/joint/doc).
         """
         snapshot.validate()
 
         # L1: per-vehicle signal domains (no grouping by intersection).
         l1 = build_candidates_joint(snapshot)
-        spacetime_gaps = self._update_history_and_compute_gaps(snapshot)
+        
+        # Convert snapshot.global_spacetime_gaps (Dict[str, float]) to list format
+        # expected by plan_network_global (List[Optional[float]]), ordered by vehicle index.
+        spacetime_gaps: Optional[List[Optional[float]]] = None
+        if snapshot.global_spacetime_gaps:
+            vehicles = sorted(snapshot.vehicles, key=lambda v: int(v.order_index))
+            spacetime_gaps = []
+            for i in range(len(vehicles) - 1):
+                rear_id = str(vehicles[i].veh_id)
+                gap = snapshot.global_spacetime_gaps.get(rear_id)
+                spacetime_gaps.append(gap if gap is not None else None)
 
         if prev_plan is None:
             prev_plan = self._state.prev_plan_by_intersection.get(str(snapshot.intersection_id))
@@ -95,11 +108,24 @@ class HierarchicalController:
 
         All vehicles stay in one global headway objective. Only the signal
         execution variables are conditionally activated by TLS binding.
+        
+        Note: Uses snapshot.global_spacetime_gaps for consistent headway computation
+        across all control modes (fleet/joint/doc).
         """
         snapshot.validate()
 
         l1 = build_candidates_joint(snapshot)
-        spacetime_gaps = self._update_history_and_compute_gaps(snapshot)
+        
+        # Convert snapshot.global_spacetime_gaps (Dict[str, float]) to list format
+        # expected by plan_network_doc (List[Optional[float]]), ordered by vehicle index.
+        spacetime_gaps: Optional[List[Optional[float]]] = None
+        if snapshot.global_spacetime_gaps:
+            vehicles = sorted(snapshot.vehicles, key=lambda v: int(v.order_index))
+            spacetime_gaps = []
+            for i in range(len(vehicles) - 1):
+                rear_id = str(vehicles[i].veh_id)
+                gap = snapshot.global_spacetime_gaps.get(rear_id)
+                spacetime_gaps.append(gap if gap is not None else None)
 
         if prev_plan is None:
             prev_plan = self._state.prev_plan_by_intersection.get(str(snapshot.intersection_id))

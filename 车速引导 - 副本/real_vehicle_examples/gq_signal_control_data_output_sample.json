@@ -1,0 +1,10 @@
+{
+  "topic": "gq_signal_control_data",
+  "data": {
+    "timestamp": 1766564151078,
+    "msgCnt": 128,
+    "intersectionId": "c1",
+    "trafficLightId": 2,
+    "controlTime": 12
+  }
+}
